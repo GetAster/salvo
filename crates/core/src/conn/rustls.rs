@@ -64,6 +64,9 @@ where
 ///
 /// This is also the provider to pass to other rustls based libraries used alongside Salvo, so
 /// that the whole application agrees on a single backend.
+///
+/// [`RustlsConfig`] loads its private keys through this provider, so an
+/// application-installed process default also supplies the key loader.
 #[must_use]
 pub fn default_crypto_provider() -> Arc<CryptoProvider> {
     if let Some(provider) = CryptoProvider::get_default() {

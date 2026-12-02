@@ -8,10 +8,7 @@ use std::sync::Arc;
 
 use futures_util::stream::{Once, Stream, once};
 use tokio_rustls::rustls::SupportedProtocolVersion;
-#[cfg(any(feature = "aws-lc-rs", not(feature = "ring")))]
-use tokio_rustls::rustls::crypto::aws_lc_rs::sign::any_supported_type;
-#[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-use tokio_rustls::rustls::crypto::ring::sign::any_supported_type;
+use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
@@ -91,7 +88,12 @@ impl Keycert {
         &self.ocsp_resp
     }
 
-    fn build_certified_key(&self) -> IoResult<CertifiedKey> {
+    /// Load the certificate's private key through the provider the server
+    /// config is built with, so a process-wide provider installed by the
+    /// application (a FIPS or HSM-backed one, for instance) supplies the key
+    /// loader. Loading through the compile-time backend directly would bypass
+    /// provider selection.
+    fn build_certified_key(&self, provider: &Arc<CryptoProvider>) -> IoResult<CertifiedKey> {
         let cert = CertificateDer::pem_slice_iter(&self.cert)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| IoError::other(format!("failed to parse certificate pem: {e}")))?;
@@ -103,7 +105,10 @@ impl Keycert {
         let key = PrivateKeyDer::from_pem_slice(&self.key)
             .map_err(|e| IoError::other(format!("failed to parse private key pem: {e}")))?;
 
-        let key = any_supported_type(&key).map_err(|_| IoError::other("invalid private key"))?;
+        let key = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| IoError::other(format!("invalid private key: {e}")))?;
 
         Ok(CertifiedKey {
             cert,
@@ -267,16 +272,19 @@ impl RustlsConfig {
 
     /// ServerConfig
     pub(crate) fn build_server_config(mut self) -> IoResult<ServerConfig> {
+        // The provider is selected before the keys are loaded, so private
+        // keys follow the installed provider (see `build_certified_key`).
+        let provider = default_crypto_provider();
         let fallback = self
             .fallback
             .as_mut()
-            .map(|fallback| fallback.build_certified_key())
+            .map(|fallback| fallback.build_certified_key(&provider))
             .transpose()?
             .map(Arc::new);
         let mut literal_certified_keys = HashMap::new();
         let mut wildcard_certified_keys = HashMap::new();
         for (name, keycert) in &mut self.keycerts {
-            let certified_key = Arc::new(keycert.build_certified_key()?);
+            let certified_key = Arc::new(keycert.build_certified_key(&provider)?);
             for domain in name {
                 if domain.starts_with("*.") {
                     wildcard_certified_keys.insert(
@@ -289,7 +297,6 @@ impl RustlsConfig {
             }
         }
 
-        let provider = default_crypto_provider();
         let client_auth = match &self.client_auth {
             TlsClientAuth::Off => WebPkiClientVerifier::no_client_auth(),
             TlsClientAuth::Optional(trust_anchor) => {
