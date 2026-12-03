@@ -31,7 +31,7 @@ futures-util = { workspace = true, features = ["io"], optional = true }
 quinn = { workspace = true, optional = true, default-features = false, features = [
     "runtime-tokio",
 ] }
-rcgen = { workspace = true, default-features = false, features = ["pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }
 salvo_core = { workspace = true, features = ["http1", "http2", "rustls"] }
 sha2 = { workspace = true }
 tokio = { workspace = true }
@@ -42,7 +42,7 @@ tracing = { workspace = true }
 base64 = { workspace = true }
 hyper = { workspace = true, features = ["client", "http2"] }
 http-body-util = { workspace = true }
-rcgen = { workspace = true, default-features = false, features = ["x509-parser", "pem", "ring", "aws_lc_rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["x509-parser", "pem", "ring", "aws_lc_rs"] }
 reqwest = { workspace = true }
 salvo_core = { workspace = true, features = ["test", "server"] }
 serde_json = { workspace = true }
