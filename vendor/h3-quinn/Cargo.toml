@@ -59,9 +59,9 @@ optional = true
 
 [dependencies.quinn]
 package = "noq"
-version = "=1.5.1001"
+version = "=1.5.1002"
 git = "https://forge.emrul.dev/Aster/noq.git"
-rev = "819373fafcd4a21aaf5a81352224218caa462b44"
+rev = "1c5f80cf6761a9210c60942f6d996a7eae351cee"
 features = ["futures-io"]
 default-features = false
 
