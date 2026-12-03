@@ -27,10 +27,10 @@ Topic branches in this repository predate the `feat/`/`fix/` naming and are name
 |---|---|
 | Upstream base | `v1.2.1` (`6e2ee81a7b942f0b4b5851f66d7f3aa29b951f94`) |
 | Integration branch | `upgrade/salvo-v1.2.1` |
-| Tag | `aster-salvo-v1.2.2005` (`aster-salvo-v1.2.2004` is the previous release) |
-| Pinned commit | `e5d0fe07aa0ad6f633da0814e36c1825c669fd2e` |
-| Crate versions | all 22 Salvo crates 1.2.2005; `h3-quinn` 0.0.11007; `salvo-http3` 0.7.1007; `h3` 0.0.9; `h3-datagram` 0.0.3 (unchanged since 1.0.2001). Noq backend (S11) on noq `=1.5.1003` (`c61de27d9`, `aster-noq-v1.5.1003`) |
-| Status | published with the Aster release that pins it. 1.2.2005 bumps the vendored `h3-quinn` and `salvo-http3` again because the noq requirement moved to `=1.5.1003` (a changed dependency set takes new versions). 1.2.2004 bumps the vendored `h3-quinn` and `salvo-http3` because their noq requirement moved to `=1.5.1002` (0.0.11005 is already published with `=1.5.1001`). 1.2.2003 adds S14 (salvo-acme/full on quinn+aws-lc-rs) and moves the Noq backend to 1.5.1002; no vendored source change. 1.2.2002 adds S13, key loading through the selected provider; no vendored change. 1.2.2001 moves to upstream v1.2.1 (1.1.x and 1.2.0 skipped) and to noq 1.5.1001; `h3-quinn` and `salvo-http3` take new versions because their noq requirement changed; no patch graduated, and S1, S4 and S12 are carried (see "Superseded: the S1 and S4 drop"). 1.0.2006 adds S12, the OS-aware GSO default. 1.0.2005 moves the Noq backend to noq 1.4.1004; like 1.0.2003 it carries the zstd 0.14.3 floor of 1.0.2002 (the 2026-10-16 zstd, zstd-safe and zstd-sys advisories); `h3-quinn` and `salvo-http3` take new versions because their noq requirement changed |
+| Tag | `aster-salvo-v1.2.2006` (`aster-salvo-v1.2.2004` is the previous release) |
+| Pinned commit | `c34a8623c6f8d51735bc6ec6393aacc4d1eea823` |
+| Crate versions | all 22 Salvo crates 1.2.2006; `h3-quinn` 0.0.11007; `salvo-http3` 0.7.1007; `h3` 0.0.9; `h3-datagram` 0.0.3 (unchanged since 1.0.2001). Noq backend (S11) on noq `=1.5.1003` (`c61de27d9`, `aster-noq-v1.5.1003`) |
+| Status | published with the Aster release that pins it. 1.2.2006 declares salvo-acme's rcgen directly (cargo 1.96 rejects member overrides on a workspace-inherited dep, which broke Aster's MSRV gate; 1.2.2005 was never published and is superseded, its tag retired). 1.2.2005 bumps the vendored `h3-quinn` and `salvo-http3` again because the noq requirement moved to `=1.5.1003` (a changed dependency set takes new versions). 1.2.2004 bumps the vendored `h3-quinn` and `salvo-http3` because their noq requirement moved to `=1.5.1002` (0.0.11005 is already published with `=1.5.1001`). 1.2.2003 adds S14 (salvo-acme/full on quinn+aws-lc-rs) and moves the Noq backend to 1.5.1002; no vendored source change. 1.2.2002 adds S13, key loading through the selected provider; no vendored change. 1.2.2001 moves to upstream v1.2.1 (1.1.x and 1.2.0 skipped) and to noq 1.5.1001; `h3-quinn` and `salvo-http3` take new versions because their noq requirement changed; no patch graduated, and S1, S4 and S12 are carried (see "Superseded: the S1 and S4 drop"). 1.0.2006 adds S12, the OS-aware GSO default. 1.0.2005 moves the Noq backend to noq 1.4.1004; like 1.0.2003 it carries the zstd 0.14.3 floor of 1.0.2002 (the 2026-10-16 zstd, zstd-safe and zstd-sys advisories); `h3-quinn` and `salvo-http3` take new versions because their noq requirement changed |
 | Source repository | `https://forge.emrul.dev/Aster/salvo.git` |
 
 Until this release, salvo's `main` was itself the pinned integration line: upstream merged in, patches cherry-picked on top, never force-pushed. `upgrade/salvo-v1.0` now holds that line at the same commit, and `main` became upstream `main` plus one commit (the README preamble and this ledger).
@@ -40,16 +40,16 @@ Remotes: `origin` is `https://emrul@forge.emrul.dev/Aster/salvo.git` (Forge: `ma
 Pin block for source-tree builds (`[patch.crates-io]`). The fork patches `h3`, `h3-quinn`, `h3-datagram` and `salvo-http3` internally, and `[patch.crates-io]` does not cross workspaces, so every root re-declares the whole family at the same rev:
 
 ```toml
-salvo        = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "e5d0fe07aa0ad6f633da0814e36c1825c669fd2e" }
-salvo_core   = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "e5d0fe07aa0ad6f633da0814e36c1825c669fd2e" }
-salvo_macros = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "e5d0fe07aa0ad6f633da0814e36c1825c669fd2e" }
-salvo-http3  = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "e5d0fe07aa0ad6f633da0814e36c1825c669fd2e" }
-h3           = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "e5d0fe07aa0ad6f633da0814e36c1825c669fd2e" }
-h3-quinn     = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "e5d0fe07aa0ad6f633da0814e36c1825c669fd2e" }
-h3-datagram  = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "e5d0fe07aa0ad6f633da0814e36c1825c669fd2e" }
+salvo        = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "c34a8623c6f8d51735bc6ec6393aacc4d1eea823" }
+salvo_core   = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "c34a8623c6f8d51735bc6ec6393aacc4d1eea823" }
+salvo_macros = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "c34a8623c6f8d51735bc6ec6393aacc4d1eea823" }
+salvo-http3  = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "c34a8623c6f8d51735bc6ec6393aacc4d1eea823" }
+h3           = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "c34a8623c6f8d51735bc6ec6393aacc4d1eea823" }
+h3-quinn     = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "c34a8623c6f8d51735bc6ec6393aacc4d1eea823" }
+h3-datagram  = { git = "https://forge.emrul.dev/Aster/salvo.git", rev = "c34a8623c6f8d51735bc6ec6393aacc4d1eea823" }
 ```
 
-Workspace version spec: `salvo = "=1.2.2005"`. The Aster repository also pins `salvo-http3` directly in `aster-transport-salvo/Cargo.toml` (`version = "=0.7.1006"`, same `rev`); bump it with the patch block. Crates published to the Aster registry: `h3`, `h3-datagram`, `h3-quinn`, `salvo`, `salvo-acme`, `salvo-cache`, `salvo-compression`, `salvo-cors`, `salvo-craft`, `salvo-craft-macros`, `salvo-csrf`, `salvo-flash`, `salvo-http3`, `salvo-jwt-auth`, `salvo-oapi`, `salvo-oapi-macros`, `salvo-otel`, `salvo-proxy`, `salvo-rate-limiter`, `salvo-serde-util`, `salvo-serve-static`, `salvo-session`, `salvo-tus`, `salvo_core`, `salvo_extra`, `salvo_macros`.
+Workspace version spec: `salvo = "=1.2.2006"`. The Aster repository also pins `salvo-http3` directly in `aster-transport-salvo/Cargo.toml` (`version = "=0.7.1006"`, same `rev`); bump it with the patch block. Crates published to the Aster registry: `h3`, `h3-datagram`, `h3-quinn`, `salvo`, `salvo-acme`, `salvo-cache`, `salvo-compression`, `salvo-cors`, `salvo-craft`, `salvo-craft-macros`, `salvo-csrf`, `salvo-flash`, `salvo-http3`, `salvo-jwt-auth`, `salvo-oapi`, `salvo-oapi-macros`, `salvo-otel`, `salvo-proxy`, `salvo-rate-limiter`, `salvo-serde-util`, `salvo-serve-static`, `salvo-session`, `salvo-tus`, `salvo_core`, `salvo_extra`, `salvo_macros`.
 
 ### Consumers
 
@@ -179,7 +179,11 @@ Validation used for releases: `cargo fmt` check; clippy (workspace, all features
 
 ## History
 
-### 2026-12-03: vendored noq move, 1.2.2005 (current)
+### 2026-12-03: cargo-1.96 manifest fix, 1.2.2006 (current)
+
+- **1.2.2006** (`c34a8623`, tag `aster-salvo-v1.2.2006`, branch `upgrade/salvo-v1.2.1`): `fix(salvo-acme): declare rcgen directly` (`dac88f2`) — cargo 1.96 rejects member-level feature overrides on a workspace-inherited dependency, so Aster's MSRV consumer gate (pipeline 229, `scripts/ci/msrv.sh`) could not resolve the salvo git source. No behavior change; salvo_core 435, salvo-acme both paths green. **1.2.2005 was never published** (the pipeline failed before publication); its tag is retired and the manifest superseded.
+
+### 2026-12-03: vendored noq move, 1.2.2005
 
 - **1.2.2005** (`e5d0fe07`, tag `aster-salvo-v1.2.2005`, branch `upgrade/salvo-v1.2.1`): version bump only — `h3-quinn` 0.0.11007 and `salvo-http3` 0.7.1007, because the vendored noq requirement moves to `=1.5.1003` (the noq fork's ALPN-rejection close fix). No source change; salvo_core 435 passed.
 
