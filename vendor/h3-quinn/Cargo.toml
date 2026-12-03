@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.70"
 name = "h3-quinn"
-version = "0.0.11006"
+version = "0.0.11007"
 authors = ["Jean-Christophe BEGUE <jc.begue@pm.me>"]
 build = false
 autolib = false
@@ -59,9 +59,9 @@ optional = true
 
 [dependencies.quinn]
 package = "noq"
-version = "=1.5.1002"
+version = "=1.5.1003"
 git = "https://forge.emrul.dev/Aster/noq.git"
-rev = "1c5f80cf6761a9210c60942f6d996a7eae351cee"
+rev = "c61de27d93256fff66c12918acabdb18f64391dc"
 features = ["futures-io"]
 default-features = false
 
