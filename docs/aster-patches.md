@@ -182,7 +182,7 @@ Validation used for releases: `cargo fmt` check; clippy (workspace, all features
 ### 2026-12-03: S14 and noq 1.5.1002, 1.2.2003 (current)
 
 - **1.2.2003** (`dac2c0dd`, tag `aster-salvo-v1.2.2003`, branch `upgrade/salvo-v1.2.1`): S14 (`78391945`, `-x` of `8671a589`), the noq re-pin to `=1.5.1002` at `1c5f80cf` (root `quinn` alias + `vendor/h3-quinn`), and the version bump. The 2026-12-03 ring-removal wave (FIPS D4): salvo-acme's `full` leaves ring behind. `h3-quinn` and `salvo-http3` keep their versions (their sources are unchanged; only the noq rev moves).
-- Validation: `cargo test -p salvo_core --features "rustls server server-handle http1 aws-lc-rs"` 435 passed; `salvo-acme` 26 tests pass on the aws-lc path and 26 on the ring path. On the combined stack, Aster's ring-graph gate passes all 11 artifact feature sets including `aster --features expose,expose-edge` and `aster-transport-salvo`.
+- Validation: `cargo test -p salvo_core --features "rustls server server-handle http1 aws-lc-rs"` 435 passed; `salvo-acme` 26 tests pass on the aws-lc path and 26 on the ring path. On the combined stack, Aster's ring-graph gate passes all 11 artifact feature sets including `aster --features expose,expose-edge` and `aster-transport-salvo`. **Consumer-trial caveat:** the tag is suite-qualified, not consumer-trial-qualified — portal-agent hits only its documented host-ffmpeg limitation at any pin, and the registry consumers trial after publication; the release-candidate pipeline on the next Aster release is the consumer gate.
 
 ### 2026-11-24: upstream v1.2.1 and noq 1.5.1001, 1.2.2001
 
