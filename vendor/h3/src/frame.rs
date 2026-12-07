@@ -27,7 +27,42 @@ pub struct FrameStream<S, B> {
     remaining_data: usize,
 }
 
+/// Frames other than DATA are buffered whole before they are decoded, so the
+/// declared payload length of every other frame is bounded by the stream's
+/// limit. A frame that declares more closes the connection with
+/// H3_EXCESSIVE_LOAD before its payload is buffered.
+pub(crate) const DEFAULT_MAX_FRAME_LEN: usize = 1 << 20;
+
+/// Control and push streams carry SETTINGS, GOAWAY, MAX_PUSH_ID, CANCEL_PUSH
+/// and grease, all a few bytes long.
+pub(crate) const CONTROL_MAX_FRAME_LEN: usize = 16 << 10;
+
+/// Smallest limit for a request stream, so a header section modestly over
+/// `max_field_section_size` still reaches the QPACK check and its 431 response.
+const REQUEST_MIN_FRAME_LEN: usize = 64 << 10;
+
+/// A frame's type and length are one varint each.
+const FRAME_HEADER_MAX_LEN: usize = 2 * crate::proto::varint::VarInt::MAX_SIZE;
+
+/// The frame-length limit for request streams with the given local
+/// `max_field_section_size`. An encoded field section is no larger than the
+/// field section size it decodes to, so twice the limit leaves room for a
+/// peer that exceeds it to be answered with 431 rather than a connection error.
+pub(crate) fn request_max_frame_len(max_field_section_size: u64) -> usize {
+    if max_field_section_size >= crate::proto::varint::VarInt::MAX.0 {
+        return DEFAULT_MAX_FRAME_LEN;
+    }
+    usize::try_from(max_field_section_size.saturating_mul(2))
+        .unwrap_or(usize::MAX)
+        .max(REQUEST_MIN_FRAME_LEN)
+}
+
 impl<S, B> FrameStream<S, B> {
+    /// Sets the largest payload length accepted for a frame other than DATA.
+    pub(crate) fn set_max_frame_len(&mut self, max_frame_len: usize) {
+        self.decoder.max_frame_len = max_frame_len;
+    }
+
     pub fn new(stream: BufRecvStream<S, B>) -> Self {
         Self {
             stream,
@@ -202,9 +237,18 @@ where
     }
 }
 
-#[derive(Default)]
 pub struct FrameDecoder {
     expected: Option<usize>,
+    max_frame_len: usize,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self {
+            expected: None,
+            max_frame_len: DEFAULT_MAX_FRAME_LEN,
+        }
+    }
 }
 
 impl FrameDecoder {
@@ -232,6 +276,19 @@ impl FrameDecoder {
             };
 
             match decoded {
+                // `pos` covers the type, the length and, for any frame but DATA,
+                // the payload.
+                Err(frame::FrameError::UnknownFrame(_)) | Ok(_)
+                    if pos > self.max_frame_len.saturating_add(FRAME_HEADER_MAX_LEN) =>
+                {
+                    return Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLength));
+                }
+                // `min` is the type and length bytes plus the declared payload.
+                Err(frame::FrameError::Incomplete(min))
+                    if min > self.max_frame_len.saturating_add(FRAME_HEADER_MAX_LEN) =>
+                {
+                    return Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLength));
+                }
                 Err(frame::FrameError::UnknownFrame(_ty)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
                     //# Endpoints MUST
@@ -301,6 +358,8 @@ pub enum FrameProtocolError {
     Settings(SettingsError),
     InvalidStreamId(InvalidStreamId),
     InvalidPushId(InvalidPushId),
+    /// A frame other than DATA declared a payload longer than the stream accepts.
+    ExcessiveLength,
 }
 
 #[cfg(test)]
@@ -492,6 +551,69 @@ mod tests {
             |cx| to_bytes(stream.poll_data(cx)),
             Ok(Some(b)) if b.remaining() == 2
         );
+    }
+
+    /// One frame of reserved type 0x21 declaring `declared` bytes, then
+    /// `chunks` chunks of 1 KiB.
+    fn oversized_frame_stream(
+        declared: u64,
+        chunks: usize,
+        max_frame_len: usize,
+    ) -> FrameStream<FakeRecv, ()> {
+        use crate::proto::varint::BufMutExt as _;
+        let mut recv = FakeRecv::default();
+        let mut head = BytesMut::with_capacity(16);
+        head.write_var(0x21);
+        head.write_var(declared);
+        recv.chunk(head.freeze());
+        for _ in 0..chunks {
+            recv.chunk(Bytes::from(vec![0u8; 1024]));
+        }
+        let mut stream = FrameStream::new(BufRecvStream::new(recv));
+        stream.set_max_frame_len(max_frame_len);
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_frame_declaring_more_than_the_limit_is_refused_before_buffering() {
+        let mut stream = oversized_frame_stream(1 << 30, 64, 16 << 10);
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLength))
+        );
+        let buffered = stream.stream.buf().remaining();
+        assert!(buffered < 16 << 10, "{buffered} bytes buffered");
+    }
+
+    #[tokio::test]
+    async fn a_frame_at_the_limit_is_decoded() {
+        // An unknown frame exactly at the limit is skipped, then the stream ends.
+        let mut stream = oversized_frame_stream(16 << 10, 16, 16 << 10);
+        assert_poll_matches!(|cx| stream.poll_next(cx), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_complete_oversized_frame_is_refused() {
+        // The whole frame arrives in one read, so it is never incomplete.
+        let mut buf = BytesMut::with_capacity(64);
+        Frame::headers(vec![0u8; 2048]).encode_with_payload(&mut buf);
+        let mut recv = FakeRecv::default();
+        recv.chunk(buf.freeze());
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+        stream.set_max_frame_len(1024);
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLength))
+        );
+    }
+
+    #[test]
+    fn request_frame_limit_follows_the_field_section_limit() {
+        use crate::proto::varint::VarInt;
+        assert_eq!(request_max_frame_len(VarInt::MAX.0), DEFAULT_MAX_FRAME_LEN);
+        assert_eq!(request_max_frame_len(12), 64 << 10);
+        assert_eq!(request_max_frame_len(64 << 10), 128 << 10);
+        assert_eq!(request_max_frame_len(16 << 20), 32 << 20);
     }
 
     #[tokio::test]
