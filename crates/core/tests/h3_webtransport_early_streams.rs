@@ -277,3 +277,94 @@ async fn ordinary_h3_request_does_not_wait_for_peer_settings() {
 async fn late_peer_settings_enable_independent_h3_headers() {
     ordinary_request_with_delayed_settings(true).await;
 }
+
+/// Limit: WebTransport sessions per connection. The server advertises
+/// `SETTINGS_WT_MAX_SESSIONS = 1`; a second extended CONNECT on the same connection
+/// must not become a live session while the first is open.
+#[tokio::test]
+async fn limit_webtransport_sessions_per_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    #[handler]
+    async fn endpoint(req: &mut Request) -> Result<(), salvo_core::Error> {
+        let session = req.web_transport_mut().await?;
+        let live = LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+        PEAK.fetch_max(live, Ordering::SeqCst);
+        // Hold the session open until the connection goes away.
+        let _ = session.accept_bi().await;
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    let server_config = RustlsConfig::new(
+        Keycert::new()
+            .cert(include_bytes!("../certs/cert.pem").as_slice())
+            .key(include_bytes!("../certs/key.pem").as_slice()),
+    )
+    .build_quinn_config()
+    .unwrap();
+    let endpoint_quic =
+        quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = endpoint_quic.local_addr().unwrap();
+    let server = Server::new(QuinnAcceptor::new(endpoint_quic, address, CancellationToken::new()));
+    let handle = server.handle();
+    let server_task = tokio::spawn(server.try_serve(Router::new().goal(endpoint)));
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(include_bytes!("../certs/chain.pem")) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let mut tls = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    )));
+    let connection = client.connect(address, "testserver.com").unwrap().await.unwrap();
+
+    let mut settings = Vec::new();
+    for (id, value) in [(0x08, 1), (0x33, 1), (0x2b60_3742, 1), (0x2b60_3743, 1)] {
+        varint(id, &mut settings);
+        varint(value, &mut settings);
+    }
+    let mut control_wire = vec![0, 4];
+    varint(settings.len() as u64, &mut control_wire);
+    control_wire.extend_from_slice(&settings);
+    let mut control = connection.open_uni().await.unwrap();
+    control.write_all(&control_wire).await.unwrap();
+
+    let mut block = vec![0, 0];
+    for (name, value) in [
+        (":method", "CONNECT"),
+        (":scheme", "https"),
+        (":authority", "testserver.com"),
+        (":path", "/"),
+        (":protocol", "webtransport"),
+    ] {
+        literal(name, value, &mut block);
+    }
+    let mut headers = vec![1];
+    varint(block.len() as u64, &mut headers);
+    headers.extend_from_slice(&block);
+
+    // Open eight CONNECT streams for WebTransport on one connection.
+    let mut streams = Vec::new();
+    for _ in 0..8 {
+        let (mut send, receive) = connection.open_bi().await.unwrap();
+        send.write_all(&headers).await.unwrap();
+        streams.push((send, receive));
+    }
+    // Give the server time to process every CONNECT it is willing to.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let peak = PEAK.load(Ordering::SeqCst);
+    connection.close(0u32.into(), b"test complete");
+    handle.stop_forceful();
+    let _ = timeout(DEADLINE, server_task).await;
+    assert_eq!(peak, 1, "{peak} WebTransport sessions were live on one connection; the limit is 1");
+}
