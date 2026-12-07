@@ -221,3 +221,223 @@ mod tls {
         task.await.unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Limits on the HTTP/1 and HTTP/2 parsers, at the defaults `Server::new` ships.
+// ---------------------------------------------------------------------------
+mod limits {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[handler]
+    async fn payload_len(req: &mut Request) -> String {
+        match req.payload().await {
+            Ok(bytes) => format!("accepted {}", bytes.len()),
+            Err(_) => "refused".to_owned(),
+        }
+    }
+
+    async fn serve() -> (std::net::SocketAddr, salvo_core::server::ServerHandle, tokio::task::JoinHandle<()>) {
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let address = acceptor.local_addr().unwrap();
+        let server = Server::new(acceptor);
+        let handle = server.handle();
+        let router = Router::new().get(ok).post(payload_len);
+        let task = tokio::spawn(server.serve(router));
+        (address, handle, task)
+    }
+
+    /// Sends `bytes` and returns what the server answered before it closed or went quiet.
+    async fn exchange(address: std::net::SocketAddr, bytes: Vec<u8>) -> String {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut read, mut write) = stream.split();
+        let sending = async {
+            let _ = write.write_all(&bytes).await;
+        };
+        let receiving = async {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), read.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => out.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            out
+        };
+        let (_, out) = tokio::join!(sending, receiving);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Limit: HTTP/1 header section. hyper's default read buffer is 8192 + 4096 * 100 bytes.
+    #[tokio::test]
+    async fn limit_http1_header_section_size() {
+        let (address, handle, task) = serve().await;
+        let mut request = b"GET / HTTP/1.1\r\nHost: x\r\nX-Large: ".to_vec();
+        request.extend(std::iter::repeat_n(b'a', 1024 * 1024));
+        request.extend_from_slice(b"\r\n\r\n");
+        let reply = exchange(address, request).await;
+        handle.stop_forceful();
+        let _ = task.await;
+        assert!(!reply.starts_with("HTTP/1.1 200"), "a 1 MiB header was accepted");
+    }
+
+    /// Limit: HTTP/1 header count. hyper parses at most 100 headers.
+    #[tokio::test]
+    async fn limit_http1_header_count() {
+        let (address, handle, task) = serve().await;
+        let mut request = b"GET / HTTP/1.1\r\nHost: x\r\n".to_vec();
+        for i in 0..150 {
+            request.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        request.extend_from_slice(b"\r\n");
+        let reply = exchange(address, request).await;
+        handle.stop_forceful();
+        let _ = task.await;
+        assert!(!reply.starts_with("HTTP/1.1 200"), "150 headers were accepted");
+    }
+
+    /// Limit: request body through `Request::payload`: 64 KiB by default.
+    #[tokio::test]
+    async fn limit_http1_request_body_payload_default() {
+        let (address, handle, task) = serve().await;
+        let body = vec![b'x'; 1024 * 1024];
+        let mut request =
+            format!("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        request.extend(body);
+        let reply = exchange(address, request).await;
+        handle.stop_forceful();
+        let _ = task.await;
+        assert!(!reply.contains("accepted"), "a 1 MiB body passed payload(): {reply}");
+    }
+
+    /// Limit: HTTP/1 request line / URI length, which shares the header read buffer.
+    #[tokio::test]
+    async fn limit_http1_request_target_length() {
+        let (address, handle, task) = serve().await;
+        let mut request = b"GET /".to_vec();
+        request.extend(std::iter::repeat_n(b'a', 1024 * 1024));
+        request.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+        let reply = exchange(address, request).await;
+        handle.stop_forceful();
+        let _ = task.await;
+        assert!(!reply.starts_with("HTTP/1.1 200"), "a 1 MiB request target was accepted");
+    }
+
+    /// Reads the server's initial HTTP/2 SETTINGS and returns (identifier, value) pairs.
+    async fn h2_server_settings(address: std::net::SocketAddr) -> Vec<(u16, u32)> {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        hello.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]); // empty SETTINGS
+        stream.write_all(&hello).await.unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while out.len() < 9 + 128 && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => out.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+            if out.len() >= 9 {
+                let len = u32::from_be_bytes([0, out[0], out[1], out[2]]) as usize;
+                if out[3] == 4 && out.len() >= 9 + len {
+                    break;
+                }
+            }
+        }
+        assert!(out.len() >= 9 && out[3] == 4, "no SETTINGS frame from the server");
+        let len = u32::from_be_bytes([0, out[0], out[1], out[2]]) as usize;
+        out[9..9 + len]
+            .chunks_exact(6)
+            .map(|c| (u16::from_be_bytes([c[0], c[1]]), u32::from_be_bytes([c[2], c[3], c[4], c[5]])))
+            .collect()
+    }
+
+    /// Limit: HTTP/2 concurrent streams. hyper advertises SETTINGS_MAX_CONCURRENT_STREAMS = 200.
+    #[cfg(feature = "http2-cleartext")]
+    #[tokio::test]
+    async fn limit_http2_concurrent_streams_advertised() {
+        let (address, handle, task) = serve().await;
+        let settings = h2_server_settings(address).await;
+        handle.stop_forceful();
+        let _ = task.await;
+        let value = settings.iter().find(|(id, _)| *id == 3).map(|(_, v)| *v);
+        assert!(matches!(value, Some(v) if v <= 256), "MAX_CONCURRENT_STREAMS = {value:?}");
+    }
+
+    /// Limit: HTTP/2 header list. hyper advertises SETTINGS_MAX_HEADER_LIST_SIZE = 16 KiB.
+    #[cfg(feature = "http2-cleartext")]
+    #[tokio::test]
+    async fn limit_http2_header_list_size_advertised() {
+        let (address, handle, task) = serve().await;
+        let settings = h2_server_settings(address).await;
+        handle.stop_forceful();
+        let _ = task.await;
+        let value = settings.iter().find(|(id, _)| *id == 6).map(|(_, v)| *v);
+        assert!(matches!(value, Some(v) if v <= 64 * 1024), "MAX_HEADER_LIST_SIZE = {value:?}");
+    }
+
+    /// Limit: an over-limit HTTP/2 header block is refused, not just advertised against.
+    /// The client below ignores the advertised limit by sending the block as raw frames.
+    #[cfg(feature = "http2-cleartext")]
+    #[tokio::test]
+    async fn limit_http2_oversized_header_block_refused() {
+        let (address, handle, task) = serve().await;
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        // HEADERS (no END_HEADERS) then CONTINUATION frames carrying 1 MiB of literal header value.
+        let mut block = vec![0x82, 0x84, 0x86, 0x41, 0x01, b'x']; // :method GET, :path /, :scheme http, :authority x
+        block.extend_from_slice(&[0x40, 0x07]);
+        block.extend_from_slice(b"x-large");
+        let value_len = 1024 * 1024usize;
+        // value length as HPACK integer with 7-bit prefix
+        let mut n = value_len - 127;
+        block.push(127);
+        while n >= 128 {
+            block.push((n % 128) as u8 | 128);
+            n /= 128;
+        }
+        block.push(n as u8);
+        let first = block.len().min(16000);
+        let header = |len: usize, kind: u8, flags: u8| {
+            let mut h = (len as u32).to_be_bytes()[1..].to_vec();
+            h.extend_from_slice(&[kind, flags, 0, 0, 0, 1]);
+            h
+        };
+        bytes.extend(header(block.len(), 1, 0));
+        bytes.extend(&block);
+        let mut remaining = value_len;
+        while remaining > 0 {
+            let chunk = remaining.min(16000);
+            remaining -= chunk;
+            bytes.extend(header(chunk, 9, if remaining == 0 { 4 } else { 0 }));
+            bytes.extend(std::iter::repeat_n(b'a', chunk));
+        }
+        let _ = first;
+        let _ = stream.write_all(&bytes).await;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => out.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        handle.stop_forceful();
+        let _ = task.await;
+        // A refusal is a GOAWAY (type 7), RST_STREAM (type 3) or a 431 HEADERS reply; a 200 would
+        // carry the "ok" body in a DATA frame (type 0).
+        assert!(!out.windows(2).any(|w| w == b"ok"), "a 1 MiB HTTP/2 header block reached the handler");
+        let mut kinds = Vec::new();
+        let mut at = 0;
+        while at + 9 <= out.len() {
+            kinds.push(out[at + 3]);
+            at += 9 + u32::from_be_bytes([0, out[at], out[at + 1], out[at + 2]]) as usize;
+        }
+        assert!(
+            kinds.iter().any(|k| *k == 3 || *k == 7),
+            "the server answered the oversized block with neither RST_STREAM nor GOAWAY: frames {kinds:?}"
+        );
+    }
+}
