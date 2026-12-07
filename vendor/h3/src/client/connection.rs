@@ -214,9 +214,13 @@ where
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
+        let mut frame_stream = FrameStream::new(BufRecvStream::new(stream));
+        frame_stream.set_max_frame_len(crate::frame::request_max_frame_len(
+            self.max_field_section_size,
+        ));
         let request_stream = RequestStream {
             inner: connection::RequestStream::new(
-                FrameStream::new(BufRecvStream::new(stream)),
+                frame_stream,
                 self.max_field_section_size,
                 self.conn_state.clone(),
                 self.send_grease_frame,
