@@ -7,7 +7,13 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+[features]
+unguarded = []
+
 [dependencies]
+bytes = "1"
+h3 = { path = "../vendor/h3", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-datagram = { path = "../vendor/h3-datagram" }
 base64 = "0.22"
 libfuzzer-sys = "0.4"
 salvo-jwt-auth = { path = "../crates/jwt-auth", features = ["oidc"] }
@@ -87,3 +93,20 @@ path = "fuzz_targets/tus_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "h3_frames"
+path = "fuzz_targets/h3_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_webtransport"
+path = "fuzz_targets/h3_webtransport.rs"
+test = false
+doc = false
+bench = false
+
+[patch.crates-io]
+h3 = { path = "../vendor/h3" }
