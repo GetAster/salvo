@@ -403,7 +403,7 @@ async fn truncated_h3_data_frame_is_an_error_not_a_panic() {
     static PANICKED: AtomicBool = AtomicBool::new(false);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if info.to_string().contains("remaining_data") {
+        if info.to_string().contains("still data to read") {
             PANICKED.store(true, Ordering::SeqCst);
         }
         previous(info);
