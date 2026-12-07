@@ -74,8 +74,15 @@ impl Default for Builder {
         Self::new()
     }
 }
+/// Largest request header section, in bytes as RFC 9114 section 4.2.2 counts
+/// them, that the HTTP/3 listener accepts and advertises by default.
+pub const DEFAULT_MAX_FIELD_SECTION_SIZE: u64 = 64 * 1024;
+
 impl Builder {
     /// Create a new builder.
+    ///
+    /// Request header sections are limited to [`DEFAULT_MAX_FIELD_SECTION_SIZE`];
+    /// call `max_field_section_size` on the builder to change it.
     #[must_use]
     pub fn new() -> Self {
         let mut builder = salvo_http3::server::builder();
@@ -83,6 +90,10 @@ impl Builder {
             .enable_webtransport(true)
             .enable_extended_connect(true)
             .enable_datagram(true)
+            // h3's default is 2^62-1, which advertises and accepts header
+            // sections of any size. Applications that need more can raise it
+            // through `DerefMut`.
+            .max_field_section_size(DEFAULT_MAX_FIELD_SECTION_SIZE)
             // MUST stay 1 while this stack is single-session: advertising
             // WT_MAX_SESSIONS > 1 flips Apple's Network.framework client into a
             // multi-session mode this server doesn't implement (no session
