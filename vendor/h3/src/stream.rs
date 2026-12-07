@@ -287,8 +287,16 @@ where
 
     pub fn into_stream(self) -> AcceptedRecvStream<S, B> {
         match self.ty.expect("Stream type not resolved yet") {
-            StreamType::CONTROL => AcceptedRecvStream::Control(FrameStream::new(self.stream)),
-            StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::new(self.stream)),
+            StreamType::CONTROL => {
+                let mut stream = FrameStream::new(self.stream);
+                stream.set_max_frame_len(crate::frame::CONTROL_MAX_FRAME_LEN);
+                AcceptedRecvStream::Control(stream)
+            }
+            StreamType::PUSH => {
+                let mut stream = FrameStream::new(self.stream);
+                stream.set_max_frame_len(crate::frame::CONTROL_MAX_FRAME_LEN);
+                AcceptedRecvStream::Push(stream)
+            }
             StreamType::ENCODER => AcceptedRecvStream::Encoder(self.stream),
             StreamType::DECODER => AcceptedRecvStream::Decoder(self.stream),
             StreamType::WEBTRANSPORT_UNI => AcceptedRecvStream::WebTransportUni(

@@ -142,8 +142,11 @@ where
 
     fn create_resolver_internal(
         &self,
-        stream: FrameStream<C::BidiStream, B>,
+        mut stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
+        stream.set_max_frame_len(crate::frame::request_max_frame_len(
+            self.max_field_section_size,
+        ));
         RequestResolver {
             frame_stream: stream,
             request_end_send: self.request_end_send.clone(),
