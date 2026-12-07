@@ -20,7 +20,7 @@ use crate::conn::{Coupler, HttpBuilder, IntoConfigStream};
 use crate::service::HyperHandler;
 
 mod builder;
-pub use builder::Builder;
+pub use builder::{Builder, DEFAULT_MAX_FIELD_SECTION_SIZE};
 pub(crate) use builder::WebTransportOwnedHandOff;
 mod listener;
 #[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
