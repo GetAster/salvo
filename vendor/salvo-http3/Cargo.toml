@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "salvo-http3"
-version = "0.7.1008"
+version = "0.7.1009"
 build = false
 autolib = false
 autobins = false
@@ -50,14 +50,14 @@ version = "0.3"
 default-features = false
 
 [dependencies.h3]
-version = "0.0.9"
+version = "0.0.9001"
 features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"]
 
 [dependencies.h3-datagram]
-version = "0.0.3"
+version = "0.0.3001"
 
 [dependencies.h3-quinn]
-version = "0.0.11008"
+version = "0.0.11009"
 features = ["datagram"]
 optional = true
 
