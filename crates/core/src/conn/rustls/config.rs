@@ -18,7 +18,7 @@ pub use tokio_rustls::rustls::server::ServerConfig;
 
 use crate::{IntoVecString, conn::IntoConfigStream};
 
-use super::{default_crypto_provider, read_trust_anchor};
+use super::{KeyExchangePolicy, default_crypto_provider, read_trust_anchor};
 
 /// Private key and certificate
 #[derive(Clone, Debug)]
@@ -164,6 +164,8 @@ pub struct RustlsConfig {
     pub alpn_protocols: Vec<Vec<u8>>,
     /// Supported TLS versions.
     pub tls_versions: &'static [&'static SupportedProtocolVersion],
+    /// Key-exchange policy; see [`KeyExchangePolicy`].
+    pub key_exchange: KeyExchangePolicy,
 }
 
 impl RustlsConfig {
@@ -177,6 +179,7 @@ impl RustlsConfig {
             client_auth: TlsClientAuth::Off,
             alpn_protocols: alpn_protocols(),
             tls_versions: tokio_rustls::rustls::ALL_VERSIONS,
+            key_exchange: KeyExchangePolicy::default(),
         }
     }
 
@@ -270,11 +273,24 @@ impl RustlsConfig {
         self
     }
 
+    /// Sets the key-exchange policy; the default is [`KeyExchangePolicy::Prefer`], which leaves
+    /// the provider's groups as they are.
+    ///
+    /// [`KeyExchangePolicy::Require`] admits only the post-quantum hybrid, which exists only in
+    /// TLS 1.3: TLS 1.2 clients are refused. Building the server config fails when the crypto
+    /// provider has no post-quantum group.
+    #[inline]
+    #[must_use]
+    pub fn key_exchange(mut self, policy: KeyExchangePolicy) -> Self {
+        self.key_exchange = policy;
+        self
+    }
+
     /// ServerConfig
     pub(crate) fn build_server_config(mut self) -> IoResult<ServerConfig> {
         // The provider is selected before the keys are loaded, so private
         // keys follow the installed provider (see `build_certified_key`).
-        let provider = default_crypto_provider();
+        let provider = self.key_exchange.apply(default_crypto_provider())?;
         let fallback = self
             .fallback
             .as_mut()
