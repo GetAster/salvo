@@ -14,6 +14,9 @@ use crate::fuse::FuseConfig;
 pub(crate) mod config;
 pub use config::{Keycert, RustlsConfig, ServerConfig};
 
+mod key_exchange;
+pub use key_exchange::KeyExchangePolicy;
+
 mod listener;
 pub use listener::{RustlsAcceptor, RustlsListener};
 
