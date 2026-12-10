@@ -111,7 +111,7 @@ proc-macro-crate = { version = ">= 2, <= 4" }
 proc-macro2 = "1"
 # Keep the upstream dependency name so the Noq port stays small. The public
 # `quinn` feature/module now exposes Noq types; see docs/noq-evaluation.md.
-quinn = { package = "noq", version = "=1.6.1001", git = "https://forge.emrul.dev/Aster/noq.git", rev = "1f3a09c4aa4c5624829115726089776e73760d0a", default-features = false }
+quinn = { package = "noq", version = "=1.6.1002", git = "https://forge.emrul.dev/Aster/noq.git", rev = "ce683fc179f59a89103df4ff74fc383ca7f55a23", default-features = false }
 quote = "1"
 rand = "0.10"
 rcgen = "0.14"
