@@ -8,6 +8,7 @@ use std::time::Duration;
 use http_body_util::{BodyExt, Empty};
 use rcgen::{CertificateParams, CertificateSigningRequestParams, CertifiedIssuer, IsCa, KeyPair};
 use salvo_acme::{AcmeListener, CertIssuer, IssuedCertificate, OcspConfig};
+use salvo_core::conn::rustls::KeyExchangePolicy;
 use salvo_core::conn::{Acceptor, Listener};
 use salvo_core::prelude::*;
 use salvo_core::rt::tokio::{TokioExecutor, TokioIo};
@@ -48,13 +49,20 @@ async fn hello(req: &mut Request) -> String {
     format!("{:?} {}", req.version(), String::from_utf8_lossy(protocol))
 }
 
-async fn server() -> (SocketAddr, RootCertStore, tokio::task::JoinHandle<()>) {
+fn local_ca() -> (CertifiedIssuer<'static, KeyPair>, RootCertStore) {
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
-    let acceptor = TcpListener::new("127.0.0.1:0")
+    (ca, roots)
+}
+
+fn listener(
+    ca: CertifiedIssuer<'static, KeyPair>,
+    policy: KeyExchangePolicy,
+) -> salvo_acme::AcmeListenerBuilder<TcpListener<&'static str>> {
+    TcpListener::new("127.0.0.1:0")
         .acme()
         .directory("local", "http://127.0.0.1:1/directory")
         .add_domain("protocol.example")
@@ -63,8 +71,18 @@ async fn server() -> (SocketAddr, RootCertStore, tokio::task::JoinHandle<()>) {
             disable_stapling: true,
             ..Default::default()
         })
-        .bind()
-        .await;
+        .key_exchange(policy)
+}
+
+async fn server() -> (SocketAddr, RootCertStore, tokio::task::JoinHandle<()>) {
+    server_with(KeyExchangePolicy::default()).await
+}
+
+async fn server_with(
+    policy: KeyExchangePolicy,
+) -> (SocketAddr, RootCertStore, tokio::task::JoinHandle<()>) {
+    let (ca, roots) = local_ca();
+    let acceptor = listener(ca, policy).bind().await;
     let address = acceptor.holdings()[0]
         .local_addr
         .clone()
@@ -187,4 +205,103 @@ async fn acme_serves_http1_with_http1_or_no_alpn() {
         assert!(response.ends_with(expected), "{response}");
     }
     server.abort();
+}
+
+#[cfg(feature = "aws-lc-rs")]
+mod key_exchange {
+    use std::io;
+
+    use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group;
+    use tokio_rustls::rustls::{AlertDescription, Error as TlsError, NamedGroup};
+
+    use super::*;
+
+    /// Connects with a client that offers exactly `groups` and returns the group it negotiated.
+    async fn negotiate(
+        policy: KeyExchangePolicy,
+        groups: &[&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup],
+    ) -> io::Result<NamedGroup> {
+        let (address, roots, server) = server_with(policy).await;
+        let mut provider = (*salvo_core::conn::rustls::default_crypto_provider()).clone();
+        provider.kx_groups = groups.to_vec();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let result = TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::try_from("protocol.example").unwrap(),
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+            )
+            .await
+            .map(|tls| {
+                tls.get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name()
+            });
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn prefer_negotiates_the_hybrid_with_a_hybrid_first_client() {
+        let group = negotiate(
+            KeyExchangePolicy::Prefer,
+            &[kx_group::X25519MLKEM768, kx_group::X25519],
+        )
+        .await
+        .unwrap();
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn prefer_serves_an_x25519_only_client() {
+        let group = negotiate(KeyExchangePolicy::Prefer, &[kx_group::X25519])
+            .await
+            .unwrap();
+        assert_eq!(group, NamedGroup::X25519);
+    }
+
+    #[tokio::test]
+    async fn require_negotiates_the_hybrid_with_a_hybrid_first_client() {
+        let group = negotiate(
+            KeyExchangePolicy::Require,
+            &[kx_group::X25519MLKEM768, kx_group::X25519],
+        )
+        .await
+        .unwrap();
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn require_refuses_an_x25519_only_client() {
+        let error = negotiate(KeyExchangePolicy::Require, &[kx_group::X25519])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.get_ref().and_then(|e| e.downcast_ref::<TlsError>()),
+                Some(TlsError::AlertReceived(AlertDescription::HandshakeFailure))
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+/// The default ACME backend, `ring`, has no hybrid group, so `Require` is a bind-time error
+/// rather than a listener that refuses every client.
+#[cfg(not(feature = "aws-lc-rs"))]
+#[tokio::test]
+async fn require_without_a_post_quantum_backend_fails_to_bind() {
+    let (ca, _) = local_ca();
+    let error = listener(ca, KeyExchangePolicy::Require)
+        .try_bind()
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(error.to_string().contains("X25519MLKEM768"), "{error}");
 }
