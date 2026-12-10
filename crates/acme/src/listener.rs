@@ -9,6 +9,7 @@ use certon::handshake::CertResolver;
 use certon::solvers::Solver;
 use certon::storage::Storage;
 use certon::{AcmeIssuer, FileStorage, OcspConfig, OnDemandConfig, ZeroSslIssuer};
+use salvo_core::conn::rustls::KeyExchangePolicy;
 use salvo_core::conn::tcp::{DynTcpAcceptor, TcpCoupler, ToDynTcpAcceptor};
 use salvo_core::conn::{Accepted, Acceptor, HandshakeStream, Holding, Listener};
 use salvo_core::fuse::ArcFusePolicy;
@@ -207,6 +208,7 @@ pub struct AcmeListenerBuilder<T> {
     inner: T,
     config_builder: AcmeConfigBuilder,
     check_duration: Duration,
+    key_exchange: KeyExchangePolicy,
 }
 
 impl<T> Debug for AcmeListenerBuilder<T>
@@ -218,6 +220,7 @@ where
             .field("inner", &self.inner)
             .field("config_builder", &self.config_builder)
             .field("check_duration", &self.check_duration)
+            .field("key_exchange", &self.key_exchange)
             .finish()
     }
 }
@@ -231,7 +234,22 @@ impl<T> AcmeListenerBuilder<T> {
             inner,
             config_builder: AcmeConfig::builder(),
             check_duration: Duration::from_secs(10 * 60),
+            key_exchange: KeyExchangePolicy::default(),
         }
+    }
+
+    /// Sets the key-exchange policy of the served TLS handshakes; the default is
+    /// [`KeyExchangePolicy::Prefer`], which leaves the provider's groups as they are.
+    ///
+    /// [`KeyExchangePolicy::Require`] admits only the post-quantum hybrid, so TLS 1.2 clients
+    /// and clients without the hybrid are refused. That includes a CA validating a TLS-ALPN-01
+    /// challenge on this listener: use HTTP-01 or DNS-01 with `Require`. Binding fails when the
+    /// crypto provider has no post-quantum group (the default `ring` backend has none).
+    #[inline]
+    #[must_use]
+    pub fn key_exchange(mut self, policy: KeyExchangePolicy) -> Self {
+        self.key_exchange = policy;
+        self
     }
 
     /// Applies a complete public ACME configuration, including custom solvers
@@ -567,6 +585,7 @@ impl<T> AcmeListenerBuilder<T> {
     /// Build the rustls ServerConfig backed by certon's CertResolver.
     async fn build_server_config(
         config: &AcmeConfig,
+        key_exchange: KeyExchangePolicy,
     ) -> CoreResult<(ServerConfig, Arc<AcmeMaintenance>)> {
         // Build the cert resolver backed by certon's cache.
         let cache = certon::CertCache::new(Default::default());
@@ -606,7 +625,10 @@ impl<T> AcmeListenerBuilder<T> {
             tasks: Mutex::new(Vec::new()),
         });
 
-        let mut server_config = ServerConfig::builder_with_provider(default_crypto_provider())
+        let provider = key_exchange
+            .apply(default_crypto_provider())
+            .map_err(salvo_core::Error::other)?;
+        let mut server_config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(salvo_core::Error::other)?
             .with_no_client_auth()
@@ -640,11 +662,13 @@ where
             inner,
             config_builder,
             check_duration,
+            key_exchange,
         } = self;
 
         let acme_config = config_builder.build()?;
         let mut inner = inner.try_bind().await?;
-        let (server_config, maintenance) = Self::build_server_config(&acme_config).await?;
+        let (server_config, maintenance) =
+            Self::build_server_config(&acme_config, key_exchange).await?;
         let certon_manager = &maintenance.manager;
         let server_config = Arc::new(server_config);
         let tls_acceptor = TlsAcceptor::from(server_config.clone());
