@@ -6,8 +6,8 @@ fork as Aster's Iroh stack. It was first built on Salvo `80c472ac9e19bd6bba01e73
 `535bd88409193ae577f445a3207351bb83525f4e`; it was adopted on Noq 1.4.1
 (`13dcb5b7`: the BBRv3 fixes, receive-buffer compaction, the zero pacing-delay
 fix and the BBRv3 default) and followed the Noq releases to 1.4.1004. On
-upstream Salvo v1.2.1 it pins Noq 1.5.1001 at
-`819373fafcd4a21aaf5a81352224218caa462b44` (`upgrade/noq-v1.5.0`) from
+upstream Salvo v1.3.0 it pins Noq 1.7.1001 at
+`048b53eef1725ed7d415db8a77870fed94eeea01` (`upgrade/noq-v1.7.0`) from
 `https://forge.emrul.dev/Aster/noq.git`.
 
 Branch: `feat/noq-backend-v1.2.1` (the v1.2.1 re-cut of
