@@ -6,6 +6,144 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-rc.2] - 2026-12-14
+
+### Changed
+
+- Updated `saysion` and `certon` workspace requirements to `0.6.1` to align
+  cryptography/randomness dependencies and pull in OCSP/AIA redirect hardening.
+- Aligned `examples/Cargo.toml` `parking_lot` dependency to `0.13`. (#2098)
+
+### Fixed
+
+- Harden HTTP/3 graceful shutdown on idle connections, drain in-flight request
+  tasks while releasing handlers on transport failure or disconnect, eliminate
+  the `ConnectionGuard::drop` shutdown notification race, and enforce strict
+  unsigned `u64` parsing/clamping in `HttpRange::parse`. (#2094)
+- Harden `TrustedProxyIssuer` `X-Real-IP` fallback and IP canonicalization in
+  `salvo-rate-limiter`, use `subtle::ConstantTimeEq` in `salvo-csrf`, fix
+  RFC 7239 `Forwarded` parsing / upload host validation / Windows NTFS ADS
+  sanitization in `salvo-tus`, and omit `Content-Length: 0` on bodyless
+  requests in `salvo-proxy`. (#2095)
+- Fix `salvo-oapi-macros` panics on shadowed std-container type aliases and
+  incomplete `#[serde(content = "...")]` attributes, complete nested `$ref`
+  rewriting with RFC 6901 pointer escaping in `salvo-oapi`, add
+  `#[allow(non_camel_case_types)]` in `salvo-craft-macros`, and clean up
+  workspace clippy warnings. (#2096, #2097)
+
+## [2.0.0-rc.1] - 2026-12-12
+
+### Migration from rc.0
+
+- Replace deprecated Depot aliases such as `inject` and `obtain` with
+  `insert_typed` and `get_typed`. Use `allowed_methods` and
+  `allowed_methods_mut` on JWT finders.
+- Implement atomic `verify_guard` in custom `RateStore` implementations.
+  Custom tus stores must accept a locker in `delete_expired`.
+
+### Changed
+
+- OpenAPI derives path templates during route parsing and reports structured
+  diagnostics when merging routers. Path builders can run reentrantly.
+- ACME delegates renewals to certon and retries missing certificates.
+  WebTransport keeps the connection and stream together during upgrades.
+- Updated HTTP/3, multipart, MIME detection and session dependencies.
+
+### Fixed
+
+- Refresh cached request data after URI or header changes. Track body
+  consumption directly and recheck size limits when reusing cached forms.
+- Coordinate session persistence and cleanup when a session is replaced.
+
+## [2.0.0-rc.0] - 2026-12-09
+
+This first Salvo 2.0 release candidate requires Rust 1.95 or later.
+
+### Migration from 1.x
+
+- Enable the `test` feature explicitly for test helpers. Check optional
+  filesystem, multipart, XML and middleware features when moving to 2.0.
+- Update custom `Writer` implementations to the native async API. A hoop
+  that sets a successful status short-circuits the remaining chain unless
+  it explicitly delegates.
+- Review the CSRF cookie and proxy path/host defaults, and update OpenAPI
+  integrations that relied on inventory registration or a global schema namer.
+
+### Added
+
+- Compile supported routes into a radix trie and pre-flatten handler chains;
+  routes with custom filters can still use the fallback matcher.
+
+- Add opt-in `TcpListener::nodelay` and `TcpAcceptor::set_nodelay` to set
+  `TCP_NODELAY` on accepted TCP connections, including those under TLS listeners.
+
+### Changed
+
+- Update to certon 0.5 and mime-infer 5. Custom ACME storage implementations
+  must return and verify lock tokens. Public certificate timestamps now use
+  `time::OffsetDateTime`. Extension-based responses now prefer the registered
+  media types for Debian packages and Wavefront OBJ files.
+
+## [1.3.0] - 2026-12-07
+
+### Added
+
+- Expose `Request::normalized_path()` and re-export `HyperHandler` for custom
+  middleware and `Coupler` implementations.
+- Add sharded, self-healing Tower layer compatibility with `compat_sharded`.
+- Support optional per-response CSRF token masking and keyed `BcryptCipher`.
+- Add `without_signing` session constructors for stores that already authenticate
+  their payloads or use high-entropy server-side tokens.
+- Support Subresource Integrity for Scalar, RapiDoc, and ReDoc assets, and add
+  expiration sweeping for the TUS disk store.
+
+### Changed
+
+- Upgrade session support to saysion 0.5. Custom session stores use native async
+  trait methods and structured `SessionError` values. Read-only session renewal
+  uses `touch_session` to preserve concurrent data writes; malformed tokens and
+  lifecycle conflicts use saysion's error predicates.
+- Upgrade multipart parsing to multra 2.0 and enforce stage and part-count limits.
+- Align `#[endpoint]` extraction, return types, and parameter destructuring with
+  `#[handler]`; preserve handler identity and OpenAPI metadata through wrappers.
+- Reduce routing allocations with inline path segments and unboxed built-in
+  filters, deduplicate directory scans, and avoid copying OpenAPI response bodies.
+- Parse `#[craft]` attributes with syn to preserve spans and remove regex usage.
+
+### Fixed
+
+- Fall back from HEAD to GET routes, guard dot segments, reap idle connection
+  tasks, and preserve middleware short-circuiting on 400, 404, and 405 responses.
+- Validate HTTP/1.1 transport schemes and request-target forms, handle complete
+  HTTP/3 buffers, and correct WebSocket version and upgrade negotiation.
+- Bound range parsing and cached body reads, validate JSON extraction shapes,
+  and preserve body failures when extracting `Option<T>`.
+- Harden OIDC refresh budgets, session cookie parsing and HMAC name binding,
+  CSRF proof verification, and embedded SVG content disposition.
+- Correct CORS preflight grants and cache variation, bound blocking compression
+  tasks, skip compression for default SSE responses, and preserve flash on 3xx.
+- Honor custom rustls providers, avoid unsupported native-tls HTTP/2 negotiation,
+  harden ACME renewal, and fix proxy URL and status handling.
+- Preserve OpenTelemetry propagator context and avoid counting rejected requests
+  or clock jumps in rate guards; bound TUS metadata parsing and Moka store limits.
+- Omit connection-specific headers on HTTP/2 and HTTP/3 timeouts and discard
+  partially parsed cookies after errors.
+
+## [1.2.2] - 2026-12-02
+
+### Fixed
+
+- Reject ambiguous path parameters during strict proxy forwarding. The built-in
+  pooled proxy clients also reject NTLM and Negotiate credentials before forwarding.
+- Preserve form parsing errors in `Request::try_form_or_query`. File and seekable
+  responses handle modification times outside the HTTP date range without panicking.
+- Skip the session cookie and store write for new, unchanged sessions when
+  `save_unchanged(false)` is set. Existing sessions still renew their configured TTL.
+- Honor `Accept` when serving directory listings, include `Vary: Accept`, and
+  report directory read errors. Return HTTP 406 when no listing format is acceptable.
+- Keep pending stream accepts alive in both WebTransport examples while handling
+  other events, and continue serving the session after an empty stream.
+
 ## [1.2.1] - 2026-11-17
 
 ### Added

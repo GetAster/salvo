@@ -48,14 +48,34 @@ impl CookieStore {
     /// a login session. Renaming the cookie without the prefix opts out of the
     /// browser's host-prefix protection. Loads match the original request Cookie
     /// name exactly, ignoring percent-encoded aliases and cookie-jar overrides.
+    /// Creates a host-only CSRF cookie for HTTPS deployments (`__Host-salvo.csrf`, `Secure`,
+    /// `Path=/`, and no `Domain`).
+    ///
+    /// Equivalent to [`Self::new`], which uses this secure host-prefixed configuration by default.
     #[must_use]
     pub fn host_prefixed() -> Self {
-        Self::new().name("__Host-salvo.csrf").secure(true)
+        Self::new()
     }
 
-    /// Create a new `CookieStore`.
+    /// Create a new `CookieStore` using the secure host-prefixed `__Host-salvo.csrf` cookie.
+    ///
+    /// For plain-HTTP development or custom `Domain` / sub-path cookies, use [`Self::unprefixed`].
     #[must_use]
     pub fn new() -> Self {
+        Self {
+            ttl: Duration::days(1),
+            name: "__Host-salvo.csrf".into(),
+            path: "/".into(),
+            domain: None,
+            secure: Some(true),
+            secure_cookie_policy: SecureCookiePolicy::Always,
+        }
+    }
+
+    /// Creates an unprefixed `CookieStore` (`salvo.csrf`) that infers `Secure` from the request
+    /// scheme unless overridden.
+    #[must_use]
+    pub fn unprefixed() -> Self {
         Self {
             ttl: Duration::days(1),
             name: "salvo.csrf".into(),
@@ -142,7 +162,7 @@ impl CsrfStore for CookieStore {
     ) -> Option<(String, String)> {
         self.validate_prefix(self.cookie_is_secure(req)).ok()?;
         let parsed;
-        let cookie = if self.name.starts_with("__Host-") {
+        if self.name.starts_with("__Host-") {
             // The general cookie jar decodes percent escapes in names. Browsers
             // enforce prefixes on the original name, so an encoded alias must
             // never replace a genuinely prefixed cookie in this store.
@@ -162,15 +182,70 @@ impl CsrfStore for CookieStore {
                 return None;
             }
             parsed = Cookie::parse_encoded(raw).ok()?;
-            &parsed
-        } else {
-            req.cookie(&self.name)?
-        };
+            let (token, proof) = parsed.value().split_once('.')?;
+            return cipher
+                .verify_async(token, proof)
+                .await
+                .then(|| (token.into(), proof.into()));
+        }
+
+        // Check raw Cookie header entries matching `self.name` so an invalid
+        // sibling-domain cookie appearing later in the header cannot overwrite a
+        // valid cookie in `CookieJar`, while bounding duplicate entries to prevent
+        // expensive cipher verification amplification on forged Cookie headers.
+        const MAX_COOKIE_CANDIDATES: usize = 4;
+
+        let mut matching_cookies = 0usize;
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for header in req.headers().get_all(salvo_core::http::header::COOKIE) {
+            let Ok(header) = header.to_str() else {
+                continue;
+            };
+            for raw in header.split(';').map(str::trim) {
+                let Ok(candidate) = Cookie::parse_encoded(raw) else {
+                    continue;
+                };
+                if candidate.name() != self.name {
+                    continue;
+                }
+                matching_cookies += 1;
+                if matching_cookies > MAX_COOKIE_CANDIDATES {
+                    return None;
+                }
+                if let Some((token, proof)) = candidate.value().split_once('.') {
+                    candidates.push((token.to_owned(), proof.to_owned()));
+                }
+            }
+        }
+        if matching_cookies > 0 {
+            for (idx, (token, proof)) in candidates.iter().enumerate() {
+                if candidates[..idx]
+                    .iter()
+                    .any(|(prev_t, prev_p)| prev_t == token && prev_p == proof)
+                {
+                    continue;
+                }
+                if cipher.verify_async(token, proof).await {
+                    return Some((token.clone(), proof.clone()));
+                }
+            }
+            return None;
+        }
+
+        let cookie = req.cookie(&self.name)?;
         let (token, proof) = cookie.value().split_once('.')?;
         cipher
             .verify_async(token, proof)
             .await
             .then(|| (token.into(), proof.into()))
+    }
+    async fn load_verified<C: CsrfCipher>(
+        &self,
+        req: &mut Request,
+        depot: &mut Depot,
+        cipher: &C,
+    ) -> Option<(String, String)> {
+        self.load(req, depot, cipher).await
     }
     async fn save(
         &self,
@@ -201,14 +276,31 @@ impl CsrfStore for CookieStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use salvo_core::test::TestClient;
 
     use super::*;
-    use crate::bcrypt_cipher::BcryptCipher;
+
+    #[derive(Default)]
+    struct TestCipher(AtomicUsize);
+
+    impl CsrfCipher for TestCipher {
+        fn verify(&self, token: &str, proof: &str) -> bool {
+            proof == format!("proof-{token}")
+        }
+
+        fn generate(&self) -> (String, String) {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let token = format!("tok{n}");
+            let proof = format!("proof-{token}");
+            (token, proof)
+        }
+    }
 
     #[tokio::test]
     async fn host_prefixed_cookie_has_browser_enforced_scope() {
-        let store = CookieStore::host_prefixed();
+        let store = CookieStore::new();
         let mut req = TestClient::get("http://internal-proxy/").build();
         let mut res = Response::new();
         store
@@ -225,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn host_prefix_uses_original_cookie_names_not_decoded_jar_aliases() {
         let store = CookieStore::host_prefixed();
-        let cipher = BcryptCipher::new().cost(4);
+        let cipher = TestCipher::default();
         let (victim, victim_proof) = cipher.generate();
         let (attacker, attacker_proof) = cipher.generate();
         let genuine = format!("__Host-salvo.csrf={victim}.{victim_proof}");
@@ -279,13 +371,13 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_host_prefix_configuration_fails_closed() {
-        let cipher = BcryptCipher::new().cost(4);
+        let cipher = TestCipher::default();
         let (token, proof) = cipher.generate();
         for store in [
-            CookieStore::host_prefixed().domain("example.com"),
-            CookieStore::host_prefixed().path("/nested"),
-            CookieStore::host_prefixed().secure(false),
-            CookieStore::host_prefixed().secure_cookie_policy(SecureCookiePolicy::Never),
+            CookieStore::new().domain("example.com"),
+            CookieStore::new().path("/nested"),
+            CookieStore::new().secure(false),
+            CookieStore::new().secure_cookie_policy(SecureCookiePolicy::Never),
         ] {
             let mut req = TestClient::get("https://example.com/").build();
             req.cookies_mut()
@@ -305,8 +397,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new()
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed()
             .name("test_cookie")
             .ttl(Duration::days(1))
             .path("/test")
@@ -349,8 +441,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store_infers_secure_from_https_scheme() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new().name("test_cookie");
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed().name("test_cookie");
         let mut req = TestClient::get("https://example.com/test").build();
         let mut depot = Depot::new();
         let mut res = Response::new();
@@ -367,8 +459,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store_secure_policy_can_force_secure() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new()
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed()
             .name("test_cookie")
             .secure_cookie_policy(SecureCookiePolicy::Always);
         let mut req = TestClient::get("http://example.com/test").build();
@@ -387,8 +479,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cookie_store_secure_policy_can_disable_https_secure() {
-        let cipher = BcryptCipher::new();
-        let cookie_store = CookieStore::new()
+        let cipher = TestCipher::default();
+        let cookie_store = CookieStore::unprefixed()
             .name("test_cookie")
             .secure_cookie_policy(SecureCookiePolicy::Never);
         let mut req = TestClient::get("https://example.com/test").build();
@@ -403,5 +495,56 @@ mod tests {
 
         let cookie = res.cookies().get("test_cookie").unwrap();
         assert_eq!(cookie.secure(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn duplicate_cookie_verification_is_bounded() {
+        use std::sync::Arc;
+
+        struct CountingCipher(Arc<AtomicUsize>);
+        impl CsrfCipher for CountingCipher {
+            fn verify(&self, token: &str, proof: &str) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                proof == format!("proof-{token}")
+            }
+            fn generate(&self) -> (String, String) {
+                ("tok".into(), "proof-tok".into())
+            }
+        }
+
+        let store = CookieStore::unprefixed();
+        let verifications = Arc::new(AtomicUsize::new(0));
+        let cipher = CountingCipher(verifications.clone());
+
+        // Excessive duplicate cookies (> 4) must be rejected before running any cipher checks.
+        let flooded: String = (0..20)
+            .map(|i| format!("salvo.csrf=tok{i}.badproof{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut req = TestClient::get("https://app.example.com/")
+            .add_header("cookie", &flooded, true)
+            .build();
+        assert!(store.load(&mut req, &mut Depot::new(), &cipher).await.is_none());
+        assert_eq!(verifications.load(Ordering::SeqCst), 0);
+
+        // Identical duplicate pairs within the cap are deduplicated so cipher runs once.
+        let repeated = "salvo.csrf=tok0.bad; salvo.csrf=tok0.bad; salvo.csrf=tok0.bad";
+        let mut req = TestClient::get("https://app.example.com/")
+            .add_header("cookie", repeated, true)
+            .build();
+        assert!(store.load(&mut req, &mut Depot::new(), &cipher).await.is_none());
+        assert_eq!(verifications.load(Ordering::SeqCst), 1);
+
+        // Up to 4 distinct candidates still unshadow a valid cookie and bound worst-case work.
+        verifications.store(0, Ordering::SeqCst);
+        let unshadow = "salvo.csrf=bad1.wrong; salvo.csrf=good.proof-good; salvo.csrf=bad2.wrong";
+        let mut req = TestClient::get("https://app.example.com/")
+            .add_header("cookie", unshadow, true)
+            .build();
+        assert_eq!(
+            store.load(&mut req, &mut Depot::new(), &cipher).await,
+            Some(("good".into(), "proof-good".into()))
+        );
+        assert_eq!(verifications.load(Ordering::SeqCst), 2);
     }
 }

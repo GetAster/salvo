@@ -243,7 +243,7 @@ impl Catcher {
         res: &mut Response,
         conn: crate::ConnCtrl,
     ) {
-        let mut ctrl = FlowCtrl::with_conn(
+        let mut ctrl = FlowCtrl::for_catcher(
             self.hoops.iter().chain([&self.goal]).cloned().collect(),
             conn,
         );
@@ -542,6 +542,7 @@ fn status_error_xml(
 /// shown in error page in debug mode for security reason.
 #[doc(hidden)]
 #[inline]
+#[must_use]
 pub fn status_error_bytes(
     err: &StatusError,
     prefer_format: &Mime,
@@ -711,7 +712,6 @@ mod tests {
     }
 
     struct CustomError;
-    #[async_trait]
     impl Writer for CustomError {
         async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
             res.status_code = Some(StatusCode::INTERNAL_SERVER_ERROR);

@@ -55,8 +55,18 @@ pub trait Filter: Debug + Send + Sync + 'static {
         std::any::TypeId::of::<Self>()
     }
     #[doc(hidden)]
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+    #[doc(hidden)]
     fn type_name(&self) -> &'static str {
         std::any::type_name::<Self>()
+    }
+
+    /// Returns the path template with constraints removed and named wildcards
+    /// expressed as ordinary parameters. Filters with no template return None.
+    fn path_template(&self) -> Option<&str> {
+        None
     }
 
     /// Returns a structured description of what this filter matches.
@@ -84,6 +94,81 @@ pub trait Filter: Debug + Send + Sync + 'static {
         _method: &Method,
     ) -> Option<bool> {
         None
+    }
+
+    /// Whether [`Self::filter_for_method_sync`] is guaranteed to return `Some(...)`
+    /// without needing async fallback.
+    #[doc(hidden)]
+    #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        false
+    }
+
+    /// Synchronous fast path for [`Self::filter_for_method`].
+    ///
+    /// Returns `Some(probe_result)` when probing can complete without allocating
+    /// a boxed future, or `None` when [`Self::filter_for_method`] must be awaited.
+    #[doc(hidden)]
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        _req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        None
+    }
+
+    /// Whether [`Self::filter_sync`] is guaranteed to return `Some(bool)` without
+    /// falling back to [`Self::filter`].
+    ///
+    /// Composite filters (`And`, `Or`, `AndThen`, `OrElse`) check this before
+    /// running synchronous children so side-effectful synchronous filters are
+    /// never executed twice when a sibling requires async evaluation.
+    #[doc(hidden)]
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        false
+    }
+
+    /// Synchronously evaluate this filter when possible.
+    ///
+    /// Built-in filters override this method (and [`Self::can_filter_sync`]) so
+    /// [`Router`](crate::routing::Router) can match requests without allocating
+    /// per-filter futures. Custom asynchronous filters keep the default `None`,
+    /// causing the router to fall back to [`Self::filter`].
+    #[inline]
+    fn filter_sync(&self, _req: &mut Request, _path: &mut PathState<'_>) -> Option<bool> {
+        None
+    }
+
+    /// Whether [`Self::filter_head_fallback_sync`] is guaranteed to return `Some(bool)`
+    /// without falling back to [`Self::filter_head_fallback`].
+    #[doc(hidden)]
+    #[inline]
+    fn can_filter_head_fallback_sync(&self) -> bool {
+        self.can_filter_sync()
+    }
+
+    /// Synchronously evaluate this filter during HTTP `HEAD` -> `GET` fallback routing.
+    #[doc(hidden)]
+    #[inline]
+    fn filter_head_fallback_sync(
+        &self,
+        req: &mut Request,
+        path: &mut PathState<'_>,
+    ) -> Option<bool> {
+        self.filter_sync(req, path)
+    }
+
+    /// Asynchronously evaluate this filter during HTTP `HEAD` -> `GET` fallback routing.
+    #[doc(hidden)]
+    #[inline]
+    async fn filter_head_fallback(&self, req: &mut Request, path: &mut PathState<'_>) -> bool {
+        match self.filter_sync(req, path) {
+            Some(matched) => matched,
+            None => self.filter(req, path).await,
+        }
     }
     /// Create a new filter use `And` filter.
     ///
@@ -162,6 +247,31 @@ impl<F> Filter for FnFilter<F>
 where
     F: for<'a> Fn(&mut Request, &mut PathState<'a>) -> bool + Send + Sync + 'static,
 {
+    #[inline]
+    fn can_filter_for_method_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn filter_for_method_sync(
+        &self,
+        _req: &mut Request,
+        _state: &mut PathState<'_>,
+        _method: &Method,
+    ) -> Option<Option<bool>> {
+        Some(None)
+    }
+
+    #[inline]
+    fn can_filter_sync(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn filter_sync(&self, req: &mut Request, path: &mut PathState<'_>) -> Option<bool> {
+        Some(self.0(req, path))
+    }
+
     #[inline]
     async fn filter(&self, req: &mut Request, path: &mut PathState<'_>) -> bool {
         self.0(req, path)

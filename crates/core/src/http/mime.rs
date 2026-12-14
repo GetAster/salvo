@@ -18,43 +18,37 @@ pub fn guess_accept_mime(req: &Request, default_type: Option<Mime>) -> Mime {
         .unwrap_or_else(|| default_type.unwrap_or(mime::TEXT_HTML))
 }
 
-// Prefer the quality of the most specific matching range, rather than the
-// highest quality wildcard. An explicit q=0 therefore excludes that format.
-pub(crate) fn negotiate_accept_mime(req: &Request, supported: &[Mime]) -> Option<Mime> {
+/// Selects an offered representation using Accept field lines, quality weights
+/// and media-range specificity. Returns None if no offered format matches or if
+/// the header is absent. Equal preferences follow the order of the offered formats.
+pub fn negotiate_accept_mime(req: &Request, supported: &[Mime]) -> Option<Mime> {
     let ranges = accepted_ranges(req);
     supported
         .iter()
         .enumerate()
         .filter_map(|(order, candidate)| {
-            let best =
-                ranges
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, (range, quality))| {
-                        if range.type_() != STAR && range.type_() != candidate.type_()
-                            || range.subtype() != STAR && range.subtype() != candidate.subtype()
-                        {
+            let best = ranges
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (range, quality))| {
+                    let subtype_wildcard = range.subtype() == STAR && range.suffix().is_none();
+                    let media_specificity = match range.essence_str() {
+                        "*/*" => 0,
+                        essence if essence == candidate.essence_str() => 2,
+                        _ if subtype_wildcard && range.type_() == candidate.type_() => 1,
+                        _ => return None,
+                    };
+                    let mut parameter_count = 0;
+                    for (name, value) in range.params().filter(|(name, _)| *name != "q") {
+                        if candidate.get_param(name) != Some(value) {
                             return None;
                         }
-                        let parameter_count =
-                            range.params().take_while(|(name, _)| *name != "q").count();
-                        if !range.params().take_while(|(name, _)| *name != "q").all(
-                            |(name, value)| {
-                                candidate
-                                    .get_param(name)
-                                    .is_some_and(|actual| actual == value)
-                            },
-                        ) {
-                            return None;
-                        }
-                        let specificity = (
-                            u8::from(range.type_() != STAR),
-                            u8::from(range.subtype() != STAR),
-                            parameter_count,
-                        );
-                        Some((specificity, std::cmp::Reverse(index), *quality))
-                    })
-                    .max_by_key(|(specificity, order, _)| (*specificity, *order));
+                        parameter_count += 1;
+                    }
+                    let specificity = (media_specificity, parameter_count);
+                    Some((specificity, std::cmp::Reverse(index), *quality))
+                })
+                .max_by_key(|(specificity, order, _)| (*specificity, *order));
             best.filter(|(_, _, quality)| *quality > 0)
                 .map(|(_, _, quality)| (quality, std::cmp::Reverse(order), candidate))
         })
@@ -117,61 +111,65 @@ fn quality(value: &str) -> u16 {
     }
 }
 
-#[doc(hidden)]
-#[inline]
-#[must_use]
-pub fn detect_text_mime(buffer: &[u8]) -> Option<Mime> {
-    let info = content_inspector::inspect(buffer);
-    if info.is_text() {
-        if let Some(charset) = detect_text_charset(buffer) {
-            if charset.eq_ignore_ascii_case("utf-8") {
-                Some(mime::TEXT_PLAIN_UTF_8)
+cfg_feature! {
+    #![feature = "fs"]
+
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn detect_text_mime(buffer: &[u8]) -> Option<Mime> {
+        let info = content_inspector::inspect(buffer);
+        if info.is_text() {
+            if let Some(charset) = detect_text_charset(buffer) {
+                if charset.eq_ignore_ascii_case("utf-8") {
+                    Some(mime::TEXT_PLAIN_UTF_8)
+                } else {
+                    format!("text/plain; charset={charset}")
+                        .parse::<Mime>()
+                        .ok()
+                }
             } else {
-                format!("text/plain; charset={charset}")
-                    .parse::<Mime>()
-                    .ok()
+                Some(mime::TEXT_PLAIN_UTF_8)
             }
         } else {
-            Some(mime::TEXT_PLAIN_UTF_8)
+            None
         }
-    } else {
-        None
     }
-}
 
-#[doc(hidden)]
-#[inline]
-#[must_use]
-pub fn detect_text_charset(buffer: &[u8]) -> Option<String> {
-    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-    detector.feed(buffer, buffer.len() < 1024);
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn detect_text_charset(buffer: &[u8]) -> Option<String> {
+        let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+        detector.feed(buffer, buffer.len() < 1024);
 
-    let encoding = detector.guess(None, chardetng::Utf8Detection::Allow);
-    if encoding.name().eq_ignore_ascii_case("utf-8") {
-        Some("utf-8".into())
-    } else {
-        Some(encoding.name().into())
+        let encoding = detector.guess(None, chardetng::Utf8Detection::Allow);
+        if encoding.name().eq_ignore_ascii_case("utf-8") {
+            Some("utf-8".into())
+        } else {
+            Some(encoding.name().into())
+        }
     }
-}
 
-#[doc(hidden)]
-#[inline]
-#[must_use]
-pub fn is_charset_required_mime(mime: &Mime) -> bool {
-    matches!(mime.subtype(), mime::JAVASCRIPT | mime::XML | mime::JSON)
-        || matches!(mime.type_(), mime::TEXT)
-}
-
-#[doc(hidden)]
-#[inline]
-pub fn fill_mime_charset_if_need(mime: &mut Mime, buffer: &[u8]) {
-    if !is_charset_required_mime(mime) || mime.get_param("charset").is_some() {
-        return;
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn is_charset_required_mime(mime: &Mime) -> bool {
+        matches!(mime.subtype(), mime::JAVASCRIPT | mime::XML | mime::JSON)
+            || matches!(mime.type_(), mime::TEXT)
     }
-    if let Some(charset) = detect_text_charset(buffer)
-        && let Ok(new_mime) = format!("{mime}; charset={charset}").parse::<Mime>()
-    {
-        *mime = new_mime;
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn fill_mime_charset_if_need(mime: &mut Mime, buffer: &[u8]) {
+        if !is_charset_required_mime(mime) || mime.get_param("charset").is_some() {
+            return;
+        }
+        if let Some(charset) = detect_text_charset(buffer)
+            && let Ok(new_mime) = format!("{mime}; charset={charset}").parse::<Mime>()
+        {
+            *mime = new_mime;
+        }
     }
 }
 
@@ -181,10 +179,32 @@ mod tests {
     use crate::http::header::*;
 
     #[test]
+    fn negotiation_matches_complete_media_types() {
+        let xml: Mime = "application/problem+xml".parse().unwrap();
+        let json: Mime = "application/problem+json".parse().unwrap();
+        let offered = [xml.clone(), json.clone()];
+        for (accept, expected) in [
+            ("application/problem+json", Some(&json)),
+            ("application/problem", None),
+            ("application/*", Some(&xml)),
+            ("*/*", Some(&xml)),
+        ] {
+            let mut req = Request::default();
+            req.headers_mut()
+                .insert(ACCEPT, HeaderValue::from_static(accept));
+            assert_eq!(
+                negotiate_accept_mime(&req, &offered).as_ref(),
+                expected,
+                "{accept}"
+            );
+        }
+    }
+
+    #[test]
     fn test_guess_accept_mime() {
         let mut req = Request::default();
-        let headers = req.headers_mut();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/javascript"));
+        req.headers_mut()
+            .insert(ACCEPT, HeaderValue::from_static("application/javascript"));
         let mime = guess_accept_mime(&req, None);
         assert_eq!(mime, "application/javascript".parse::<Mime>().unwrap());
     }

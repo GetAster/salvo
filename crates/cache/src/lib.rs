@@ -245,39 +245,52 @@ impl CacheIssuer for RequestIssuer {
             let _ = write!(key, "{}:{value}", value.len());
         };
         if self.use_scheme {
-            component(req.uri().scheme_str().unwrap_or(req.scheme().as_str()));
+            let scheme = if req.has_explicit_scheme() {
+                // An absolute-form target may name another scheme than the
+                // listener's transport scheme. Handlers can observe either, so
+                // decline caching rather than poisoning the other scheme's key.
+                if req
+                    .uri()
+                    .scheme()
+                    .is_some_and(|uri_scheme| uri_scheme != req.scheme())
+                {
+                    return None;
+                }
+                req.scheme().as_str()
+            } else {
+                req.uri().scheme_str().unwrap_or(req.scheme().as_str())
+            };
+            component(scheme);
         }
         if self.use_authority {
-            let authority = match req.uri().authority() {
-                Some(authority) => {
-                    // An absolute-form target may name another authority than
-                    // the Host header. Handlers can read either one, so such a
-                    // response must not be stored under either key.
-                    let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
-                    if let Some(host) = hosts.next()
-                        && (hosts.next().is_some()
-                            || !host
-                                .as_bytes()
-                                .eq_ignore_ascii_case(authority.as_str().as_bytes()))
-                    {
-                        return None;
-                    }
-                    authority.clone()
+            let authority = if let Some(authority) = req.uri().authority() {
+                // An absolute-form target may name another authority than
+                // the Host header. Handlers can read either one, so such a
+                // response must not be stored under either key.
+                let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
+                if let Some(host) = hosts.next()
+                    && (hosts.next().is_some()
+                        || !host
+                            .as_bytes()
+                            .eq_ignore_ascii_case(authority.as_str().as_bytes()))
+                {
+                    return None;
                 }
-                None => {
-                    let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
-                    let host = hosts.next()?;
-                    if hosts.next().is_some() {
-                        return None;
-                    }
-                    let host = host.to_str().ok()?;
-                    if host.contains('@') {
-                        return None;
-                    }
-                    host.parse::<salvo_core::http::uri::Authority>().ok()?
+                authority.clone()
+            } else {
+                let mut hosts = req.headers().get_all(salvo_core::http::header::HOST).iter();
+                let host = hosts.next()?;
+                if hosts.next().is_some() {
+                    return None;
                 }
+                let host = host.to_str().ok()?;
+                if host.contains('@') {
+                    return None;
+                }
+                host.parse::<salvo_core::http::uri::Authority>().ok()?
             };
-            component(authority.as_str());
+            let normalized_authority = authority.as_str().to_ascii_lowercase();
+            component(&normalized_authority);
         }
         if self.use_path {
             component(req.uri().path());
@@ -765,7 +778,7 @@ fn cached_response(
     let body = match TryInto::<CachedBody>::try_into(&res.body) {
         Ok(body) => body,
         Err(e) => {
-            tracing::error!(error = ?e, "cache failed");
+            tracing::debug!(error = ?e, "skipping unbuffered response body in cache");
             return None;
         }
     };

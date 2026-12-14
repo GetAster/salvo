@@ -108,7 +108,6 @@
 //! use salvo_core::prelude::*;
 //!
 //! struct CustomError;
-//! #[async_trait]
 //! impl Writer for CustomError {
 //!     async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
 //!         res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
@@ -229,6 +228,13 @@ pub trait Handler: Send + Sync + 'static {
     /// Hoop this handler with middleware.
     ///
     /// This middleware is only effective when the filter returns `true`.
+    ///
+    /// # Security
+    ///
+    /// When filtering by path for authentication or access control, inspect
+    /// [`Request::normalized_path`] rather than raw `req.uri().path()` so
+    /// percent-encoded dot-segments (such as `/public/%2e%2e/admin`) match the
+    /// same target path that [`Router`](crate::routing::Router) dispatches.
     #[inline]
     fn hoop_when<H, F>(self, hoop: H, filter: F) -> HoopedHandler
     where
@@ -253,6 +259,18 @@ impl Debug for ArcHandler {
 
 #[async_trait]
 impl Handler for ArcHandler {
+    fn type_id(&self) -> std::any::TypeId {
+        self.0.type_id()
+    }
+
+    fn type_data(&self) -> Option<&(dyn ::std::any::Any + Send + Sync)> {
+        self.0.type_data()
+    }
+
+    fn type_name(&self) -> &'static str {
+        self.0.type_name()
+    }
+
     async fn handle(
         &self,
         req: &mut Request,
@@ -334,6 +352,15 @@ where
 /// `Skipper` is used to check if the request should be skipped.
 ///
 /// `Skipper` is used in many middlewares.
+///
+/// # Security
+///
+/// Avoid matching raw `req.uri().path()` prefixes when skipping authentication,
+/// CSRF, or rate-limiting middleware: [`Router`](crate::routing::Router) decodes
+/// percent-encoded segments and resolves `..` dot-segments during dispatch, so a
+/// request like `/public/%2e%2e/admin` has raw path `/public/%2e%2e/admin` while
+/// routing to `/admin`. Use [`Request::normalized_path`] instead (returning
+/// `false` when `normalized_path()` is `None`).
 pub trait Skipper: Send + Sync + 'static {
     /// Check if the request should be skipped.
     fn skipped(&self, req: &mut Request, depot: &Depot) -> bool;
@@ -415,6 +442,18 @@ impl HoopedHandler {
 }
 #[async_trait]
 impl Handler for HoopedHandler {
+    fn type_id(&self) -> std::any::TypeId {
+        self.inner.type_id()
+    }
+
+    fn type_data(&self) -> Option<&(dyn ::std::any::Any + Send + Sync)> {
+        self.inner.type_data()
+    }
+
+    fn type_name(&self) -> &'static str {
+        self.inner.type_name()
+    }
+
     async fn handle(
         &self,
         req: &mut Request,
@@ -422,16 +461,7 @@ impl Handler for HoopedHandler {
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let inner: Arc<dyn Handler> = self.inner.clone();
-        let right = ctrl.handlers.split_off(ctrl.cursor);
-        ctrl.handlers.extend(
-            self.hoops
-                .iter()
-                .cloned()
-                .chain([inner])
-                .map(Some)
-                .chain(right),
-        );
+        ctrl.splice_at_cursor(&self.hoops, self.inner.clone());
         ctrl.call_next(req, depot, res).await;
     }
 }
@@ -454,8 +484,8 @@ macro_rules! handler_tuple_impls {
         {
             async fn handle(&self, req: &mut Request, depot: &mut Depot, res: &mut Response, ctrl: &mut FlowCtrl) {
                 $(
-                    if !res.is_stamped() {
-                        self.$idx.handle(req, depot, res, ctrl).await;
+                    if ctrl.call_handler(&self.$idx, req, depot, res).await {
+                        return;
                     }
                 )+
             }
@@ -525,5 +555,94 @@ mod tests {
         }
 
         let _handler: HoopedHandler = hello.hooped();
+    }
+
+    #[tokio::test]
+    async fn tuple_handler_short_circuits_nested_success_without_skipping_around_delegation() {
+        #[handler]
+        async fn around(
+            req: &mut Request,
+            depot: &mut Depot,
+            res: &mut Response,
+            ctrl: &mut FlowCtrl,
+        ) {
+            res.status_code(StatusCode::OK);
+            ctrl.call_next(req, depot, res).await;
+        }
+
+        #[handler]
+        async fn early_success() -> StatusCode {
+            StatusCode::NO_CONTENT
+        }
+
+        #[handler]
+        async fn header_only(res: &mut Response) {
+            res.headers_mut()
+                .insert("x-tuple", http::HeaderValue::from_static("ran"));
+        }
+
+        #[handler]
+        async fn goal() -> StatusCode {
+            StatusCode::CREATED
+        }
+
+        let router = crate::Router::new()
+            .push(
+                crate::Router::with_path("early")
+                    .hoop(((early_success, header_only), header_only))
+                    .get(goal),
+            )
+            .push(crate::Router::with_path("around").get((around, header_only)));
+        let service = crate::Service::new(router);
+
+        let early = TestClient::get("http://localhost/early")
+            .send(&service)
+            .await;
+        assert_eq!(early.status_code, Some(StatusCode::NO_CONTENT));
+        assert!(!early.headers().contains_key("x-tuple"));
+
+        let delegated = TestClient::get("http://localhost/around")
+            .send(&service)
+            .await;
+        assert_eq!(delegated.status_code, Some(StatusCode::OK));
+        assert_eq!(delegated.headers()["x-tuple"], "ran");
+    }
+
+    #[tokio::test]
+    async fn tuple_handler_respects_cease_and_catcher_flows() {
+        #[handler]
+        async fn stop_early(res: &mut Response, ctrl: &mut FlowCtrl) {
+            res.render("stopped");
+            ctrl.cease();
+        }
+        #[handler]
+        async fn should_not_run(res: &mut Response) {
+            res.render("-unexpected");
+        }
+        #[handler]
+        async fn catcher_step_a(res: &mut Response) {
+            res.render("custom-404");
+        }
+        #[handler]
+        async fn catcher_step_b(res: &mut Response) {
+            res.headers_mut()
+                .insert("x-caught", http::HeaderValue::from_static("1"));
+        }
+
+        let service =
+            crate::Service::new(crate::Router::with_path("stop").get((stop_early, should_not_run)))
+                .catcher(crate::catcher::Catcher::default().hoop((catcher_step_a, catcher_step_b)));
+
+        let mut res = TestClient::get("http://127.0.0.1:8698/stop")
+            .send(&service)
+            .await;
+        assert_eq!(res.take_string().await.unwrap(), "stopped");
+
+        let mut res404 = TestClient::get("http://127.0.0.1:8698/missing")
+            .send(&service)
+            .await;
+        assert_eq!(res404.status_code, Some(StatusCode::NOT_FOUND));
+        assert_eq!(res404.headers().get("x-caught").unwrap(), "1");
+        assert_eq!(res404.take_string().await.unwrap(), "custom-404");
     }
 }

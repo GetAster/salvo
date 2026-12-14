@@ -8,7 +8,7 @@ use crate::feature::validation::Minimum;
 use crate::feature::{Feature, FeaturesExt, IsInline, TryToTokensExt, Validatable, pop_feature};
 use crate::schema_type::{SchemaFormat, SchemaType, SchemaTypeInner};
 use crate::type_tree::{GenericType, TypeTree, ValueType};
-use crate::{Deprecated, DiagResult, IntoInner, TryToTokens};
+use crate::{Deprecated, DiagLevel, DiagResult, Diagnostic, IntoInner, TryToTokens};
 
 /// Context for `ComposeSchema` code generation.
 ///
@@ -155,15 +155,24 @@ impl ComponentSchema {
                     features.push(Nullable::new().into());
                 }
 
+                let child = type_tree
+                    .children
+                    .as_deref()
+                    .and_then(|children| children.first())
+                    .ok_or_else(|| {
+                        Diagnostic::spanned(
+                            type_tree
+                                .path
+                                .as_ref()
+                                .map_or_else(proc_macro2::Span::call_site, Spanned::span),
+                            DiagLevel::Error,
+                            "Option type requires a generic type argument",
+                        )
+                    })?;
+
                 Self::new_inner(
                     ComponentSchemaProps {
-                        type_tree: type_tree
-                            .children
-                            .as_ref()
-                            .expect("ComponentSchema generic container type should have children")
-                            .iter()
-                            .next()
-                            .expect("ComponentSchema generic container type should have 1 child"),
+                        type_tree: child,
                         features: Some(features),
                         description,
                         deprecated,
@@ -182,15 +191,24 @@ impl ComponentSchema {
                 | GenericType::Rc
                 | GenericType::RefCell,
             ) => {
+                let child = type_tree
+                    .children
+                    .as_deref()
+                    .and_then(|children| children.first())
+                    .ok_or_else(|| {
+                        Diagnostic::spanned(
+                            type_tree
+                                .path
+                                .as_ref()
+                                .map_or_else(proc_macro2::Span::call_site, Spanned::span),
+                            DiagLevel::Error,
+                            "generic container type requires a generic type argument",
+                        )
+                    })?;
+
                 Self::new_inner(
                     ComponentSchemaProps {
-                        type_tree: type_tree
-                            .children
-                            .as_ref()
-                            .expect("ComponentSchema generic container type should have children")
-                            .iter()
-                            .next()
-                            .expect("ComponentSchema generic container type should have 1 child"),
+                        type_tree: child,
                         features: Some(features),
                         description,
                         deprecated,
@@ -240,6 +258,7 @@ impl ComponentSchema {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn map_to_tokens(
         tokens: &mut TokenStream,
         mut features: Vec<Feature>,
@@ -260,13 +279,16 @@ impl ComponentSchema {
             .transpose()?;
 
         // Generate property_names from the map key type (first child)
-        let children = type_tree
-            .children
-            .as_ref()
-            .expect("ComponentSchema Map type should have children");
-        let key_type = children
-            .first()
-            .expect("ComponentSchema Map type should have 2 children, getting first");
+        let Some([key_type, value_type, ..]) = type_tree.children.as_deref() else {
+            return Err(Diagnostic::spanned(
+                type_tree
+                    .path
+                    .as_ref()
+                    .map_or_else(proc_macro2::Span::call_site, Spanned::span),
+                DiagLevel::Error,
+                "Map type requires key and value generic type arguments",
+            ));
+        };
         let mut property_name_features = features.clone();
         property_name_features.push(Feature::Inline(Inline(true)));
         let property_names_schema = Self::new_inner(
@@ -293,9 +315,7 @@ impl ComponentSchema {
                 // which is used to determine the additional properties.
                 let schema_property = Self::new_inner(
                     ComponentSchemaProps {
-                        type_tree: children
-                            .get(1)
-                            .expect("ComponentSchema Map type should have 2 children"),
+                        type_tree: value_type,
                         features: Some(features),
                         description: None,
                         deprecated: None,
@@ -328,6 +348,7 @@ impl ComponentSchema {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn vec_to_tokens(
         tokens: &mut TokenStream,
         mut features: Vec<Feature>,
@@ -355,11 +376,18 @@ impl ComponentSchema {
 
         let child = type_tree
             .children
-            .as_ref()
-            .expect("ComponentSchema Vec should have children")
-            .iter()
-            .next()
-            .expect("ComponentSchema Vec should have 1 child");
+            .as_deref()
+            .and_then(|children| children.first())
+            .ok_or_else(|| {
+                Diagnostic::spanned(
+                    type_tree
+                        .path
+                        .as_ref()
+                        .map_or_else(proc_macro2::Span::call_site, Spanned::span),
+                    DiagLevel::Error,
+                    "Collection type requires an item generic type argument",
+                )
+            })?;
 
         #[cfg(feature = "smallvec")]
         let opaque_storage =
@@ -394,7 +422,7 @@ impl ComponentSchema {
             let _ = pop_feature!(features => Feature::Inline(_));
             let schema = if no_recursion {
                 quote! {{
-                    let name = #oapi::oapi::naming::assign_name::<#item>(#oapi::oapi::naming::NameRule::Auto);
+                    let name = components.assign_name::<#item>(#oapi::oapi::naming::NameRule::Auto);
                     #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::from_schema_name(name))
                 }}
             } else if inline {
@@ -487,6 +515,7 @@ impl ComponentSchema {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn non_generic_to_tokens(
         tokens: &mut TokenStream,
         mut features: Vec<Feature>,
@@ -696,8 +725,8 @@ impl ComponentSchema {
 
                         let schema = quote! {
                             {
-                                let name = #oapi::oapi::naming::assign_name::<#type_path>(#oapi::oapi::naming::NameRule::Auto);
-                                #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::new(format!("#/components/schemas/{}", name)))
+                                let name = components.assign_name::<#type_path>(#oapi::oapi::naming::NameRule::Auto);
+                                #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::from_schema_name(&name))
                             }
                         };
 
@@ -764,11 +793,10 @@ impl ComponentSchema {
                             let description_tokens = description_stream.to_token_stream();
                             let has_description = !description_tokens.is_empty();
 
-                            let schema = if type_path.is_ident("Self") && compose_context.is_some()
+                            let schema = if let Some(context) = compose_context
+                                && type_path.is_ident("Self")
                             {
-                                let generics = &compose_context
-                                    .expect("checked compose context")
-                                    .generics_ident;
+                                let generics = &context.generics_ident;
                                 quote! {{
                                     let __salvo_self_arguments = #generics.iter().map(|schema| schema.clone()
                                         .unwrap_or_else(|| #oapi::oapi::RefOr::from(true))).collect();

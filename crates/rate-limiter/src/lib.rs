@@ -96,7 +96,6 @@
 #![doc(html_logo_url = "https://salvo.rs/images/logo.svg")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter};
@@ -315,13 +314,13 @@ impl RateIssuer for TrustedProxyIssuer {
     type Key = IpAddr;
 
     async fn issue(&self, req: &mut Request, _depot: &Depot) -> Option<Self::Key> {
-        let remote_ip = req.remote_addr().ip();
+        let remote_ip = req.remote_addr().ip().map(|ip| ip.to_canonical());
         if let Some(remote_ip) = remote_ip
             && self.is_trusted(&remote_ip)
             && let Some(forwarded) =
                 extract_client_ip_via_trusted_proxies(req, &self.trusted_proxies)
         {
-            return Some(forwarded);
+            return Some(forwarded.to_canonical());
         }
         remote_ip
     }
@@ -341,24 +340,33 @@ fn extract_client_ip_via_trusted_proxies(
     // Field lines are ordered parts of the same list. Start with the last
     // field, otherwise a client-controlled first field can hide the real peer
     // address appended by a trusted proxy in a later field.
+    let mut saw_xff = false;
     for xff in req.headers().get_all("x-forwarded-for").iter().rev() {
+        saw_xff = true;
         let xff_str = xff.to_str().ok()?;
         for part in xff_str.rsplit(',') {
             // Never cross an unknown hop to select a spoofable value further
             // left, or fall back to another forwarded header after a broken chain.
-            let ip = part.trim().parse::<IpAddr>().ok()?;
-            if !trusted.contains(&ip.to_canonical()) {
+            let ip = part.trim().parse::<IpAddr>().ok()?.to_canonical();
+            if !trusted.contains(&ip) {
                 return Some(ip);
             }
         }
     }
 
-    // No usable forwarded address; fall back to `X-Real-IP` set by the trusted proxy.
-    if let Some(real_ip) = req.headers().get("x-real-ip")
+    if saw_xff {
+        return None;
+    }
+
+    // No usable forwarded address; fall back to the last `X-Real-IP` set by the trusted proxy.
+    if let Some(real_ip) = req.headers().get_all("x-real-ip").iter().next_back()
         && let Ok(real_ip_str) = real_ip.to_str()
         && let Ok(ip) = real_ip_str.trim().parse::<IpAddr>()
     {
-        return Some(ip);
+        let ip = ip.to_canonical();
+        if !trusted.contains(&ip) {
+            return Some(ip);
+        }
     }
 
     None
@@ -438,28 +446,6 @@ pub trait RateStore: Send + Sync + 'static {
         refer: &Self::Guard,
         quota: &<Self::Guard as RateGuard>::Quota,
     ) -> impl Future<Output = Result<RateLimitState<Self::Guard>, Self::Error>> + Send;
-
-    /// Get the guard from the store.
-    ///
-    /// This is a low-level operation. Quota enforcement should use
-    /// [`RateStore::verify_guard`] so verification and update can be atomic.
-    fn load_guard<Q>(
-        &self,
-        key: &Q,
-        refer: &Self::Guard,
-    ) -> impl Future<Output = Result<Self::Guard, Self::Error>> + Send
-    where
-        Self::Key: Borrow<Q>,
-        Q: Hash + Eq + Sync;
-    /// Save the guard from the store.
-    ///
-    /// This is a low-level operation. Quota enforcement should use
-    /// [`RateStore::verify_guard`] so verification and update can be atomic.
-    fn save_guard(
-        &self,
-        key: Self::Key,
-        guard: Self::Guard,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// `RateLimiter` is the main struct to used limit user request.
@@ -636,7 +622,7 @@ mod tests {
 
             async fn get<Q>(&self, key: &Q) -> Result<Self::Quota, Self::Error>
             where
-                String: Borrow<Q>,
+                String: std::borrow::Borrow<Q>,
                 Q: Hash + Eq + Sync,
             {
                 USER_QUOTAS
@@ -716,7 +702,7 @@ mod tests {
 
             async fn get<Q>(&self, key: &Q) -> Result<Self::Quota, Self::Error>
             where
-                String: Borrow<Q>,
+                String: std::borrow::Borrow<Q>,
                 Q: Hash + Eq + Sync,
             {
                 USER_QUOTAS
@@ -905,5 +891,68 @@ mod tests {
         let issuer = TrustedProxyIssuer::new(std::iter::empty::<IpAddr>());
         let probe: IpAddr = "10.0.0.5".parse().unwrap();
         assert!(!issuer.is_trusted(&probe));
+    }
+
+    #[tokio::test]
+    async fn test_trusted_proxy_issuer_canonicalizes_ipv4_mapped_keys() {
+        let issuer = TrustedProxyIssuer::new(["10.0.0.5".parse::<IpAddr>().unwrap()]);
+        let depot = Depot::new();
+
+        // Forwarded IPv4-mapped IPv6 address must canonicalize to IPv4.
+        let mut req = make_req_from_proxy("[::ffff:10.0.0.5]", Some("::ffff:198.51.100.7"), None);
+        let ip = issuer.issue(&mut req, &depot).await.expect("ip");
+        assert_eq!(ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert!(ip.is_ipv4());
+
+        // Direct IPv4-mapped IPv6 remote_ip fallback must also canonicalize to IPv4.
+        let mut direct_req = make_req_from_proxy("[::ffff:203.0.113.10]", None, None);
+        let direct_ip = issuer.issue(&mut direct_req, &depot).await.expect("ip");
+        assert_eq!(direct_ip, "203.0.113.10".parse::<IpAddr>().unwrap());
+        assert!(direct_ip.is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn test_trusted_proxy_issuer_does_not_fall_back_to_x_real_ip_when_xff_present() {
+        // When X-Forwarded-For is present and contains only trusted proxies, do not fall back
+        // to X-Real-IP (which could be spoofed by the client); fall back to remote_ip instead.
+        let issuer = TrustedProxyIssuer::new(["10.0.0.5".parse::<IpAddr>().unwrap()]);
+        let mut req = make_req_from_proxy("10.0.0.5", Some("10.0.0.5"), Some("198.51.100.99"));
+        let depot = Depot::new();
+
+        let ip = issuer.issue(&mut req, &depot).await.expect("ip");
+        assert_eq!(ip, "10.0.0.5".parse::<IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_trusted_proxy_issuer_uses_last_x_real_ip_and_rejects_trusted_x_real_ip() {
+        let issuer = TrustedProxyIssuer::new([
+            "10.0.0.5".parse::<IpAddr>().unwrap(),
+            "10.0.0.6".parse::<IpAddr>().unwrap(),
+        ]);
+        let depot = Depot::new();
+
+        // Multiple X-Real-IP headers: take the last one (appended by the proxy) and canonicalize.
+        let mut req = make_req_from_proxy("10.0.0.5", None, None);
+        req.headers_mut()
+            .append("x-real-ip", "1.2.3.4".parse().unwrap());
+        req.headers_mut()
+            .append("x-real-ip", "::ffff:203.0.113.42".parse().unwrap());
+        let ip = issuer.issue(&mut req, &depot).await.expect("ip");
+        assert_eq!(ip, "203.0.113.42".parse::<IpAddr>().unwrap());
+        assert!(ip.is_ipv4());
+
+        // If the last X-Real-IP is itself a trusted proxy, reject it and fall back to remote_ip.
+        let mut trusted_real_ip_req = make_req_from_proxy("10.0.0.5", None, None);
+        trusted_real_ip_req
+            .headers_mut()
+            .append("x-real-ip", "203.0.113.42".parse().unwrap());
+        trusted_real_ip_req
+            .headers_mut()
+            .append("x-real-ip", "::ffff:10.0.0.6".parse().unwrap());
+        let ip = issuer
+            .issue(&mut trusted_real_ip_req, &depot)
+            .await
+            .expect("ip");
+        assert_eq!(ip, "10.0.0.5".parse::<IpAddr>().unwrap());
     }
 }

@@ -24,7 +24,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_sessions_pair_cannot_be_injected_through_a_cookie() {
-        let cipher = BcryptCipher::new().cost(4);
+        let cipher = BcryptCipher::new([0x42; 32]).cost(4);
         let store = SessionStore::new();
         let mut attacker = Depot::new();
         attacker.set_session(Session::new());
@@ -80,6 +80,14 @@ impl CsrfStore for SessionStore {
             .and_then(|s| s.get::<String>(&self.name))
             .and_then(|s| s.split_once('.').map(|(t, p)| (t.to_owned(), p.to_owned())))?;
         cipher.verify_async(&token, &proof).await.then_some((token, proof))
+    }
+    async fn load_verified<C: CsrfCipher>(
+        &self,
+        req: &mut Request,
+        depot: &mut Depot,
+        cipher: &C,
+    ) -> Option<(String, String)> {
+        self.load(req, depot, cipher).await
     }
     async fn save(
         &self,

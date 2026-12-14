@@ -17,8 +17,10 @@ authors = [
 ]
 
 [features]
-default = []
+default = ["fs", "multipart"]
 full = [
+    "fs",
+    "multipart",
     "swagger-ui",
     "scalar",
     "rapidoc",
@@ -58,6 +60,8 @@ preserve-order = ["preserve-path-order", "preserve-prop-order"]
 preserve-path-order = []
 preserve-prop-order = []
 compact_str = ["salvo-oapi-macros/compact_str", "dep:compact_str"]
+fs = ["salvo_core/fs"]
+multipart = ["salvo_core/multipart"]
 rfc9457 = ["salvo_core/rfc9457"]
 
 [dependencies]
@@ -70,9 +74,7 @@ thiserror = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
-inventory = { workspace = true }
 mime-infer = { workspace = true }
-parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
@@ -94,19 +96,16 @@ compact_str = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 eyre = { workspace = true, optional = true }
 
-[build-dependencies]
-regex = { workspace = true }
-
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
-serial_test = "4"
 assert-json-diff = { workspace = true }
 salvo_core = { workspace = true, default-features = false, features = [
     "cookie",
     "test",
+    "routing-regex",
     "catcher-json",
 ] }
 serde_json = { workspace = true }

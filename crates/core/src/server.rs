@@ -33,11 +33,15 @@ use crate::conn::quinn;
 use crate::conn::{Accepted, Acceptor, Coupler, Holding, HttpBuilder};
 use crate::fuse::{ArcFusePolicy, FuseConfig, FusePolicy};
 
+fn handle_connection_join(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        tracing::error!(?error, "connection task failed");
+    }
+}
+
 fn reap_finished_connections(connections: &mut JoinSet<()>) {
     while let Some(result) = connections.try_join_next() {
-        if let Err(error) = result {
-            tracing::error!(?error, "connection task failed");
-        }
+        handle_connection_join(result);
     }
 }
 
@@ -46,25 +50,20 @@ fn reap_finished_connections(connections: &mut JoinSet<()>) {
 struct ConnectionGuard {
     alive: Arc<AtomicUsize>,
     notify: Arc<Notify>,
-    graceful_stop: CancellationToken,
 }
 
 #[cfg(feature = "server-handle")]
 impl ConnectionGuard {
-    fn new(alive: Arc<AtomicUsize>, notify: Arc<Notify>, graceful_stop: CancellationToken) -> Self {
+    fn new(alive: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
         alive.fetch_add(1, Ordering::Release);
-        Self {
-            alive,
-            notify,
-            graceful_stop,
-        }
+        Self { alive, notify }
     }
 }
 
 #[cfg(feature = "server-handle")]
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        if self.alive.fetch_sub(1, Ordering::AcqRel) == 1 && self.graceful_stop.is_cancelled() {
+        if self.alive.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.notify.notify_one();
         }
     }
@@ -454,6 +453,10 @@ impl<A: Acceptor + Send> Server<A> {
                             handle_stop_command!(cmd);
                             break;
                         }
+                        Some(result) = connections.join_next(), if !connections.is_empty() => {
+                            handle_connection_join(result);
+                            continue;
+                        }
                         permit = semaphore.clone().acquire_owned() => {
                             Some(permit.expect("connection semaphore is never closed"))
                         }
@@ -470,7 +473,6 @@ impl<A: Acceptor + Send> Server<A> {
                                 let connection_guard = ConnectionGuard::new(
                                     alive_connections.clone(),
                                     notify.clone(),
-                                    graceful_stop_token.clone(),
                                 );
                                 let upgrade_scope = conn_ctrl.upgrade_scope();
                                 let service = service.clone();
@@ -508,6 +510,9 @@ impl<A: Acceptor + Send> Server<A> {
                     Some(cmd) = rx_cmd.recv() => {
                         handle_stop_command!(cmd);
                         break;
+                    },
+                    Some(result) = connections.join_next(), if !connections.is_empty() => {
+                        handle_connection_join(result);
                     },
                 }
             }
@@ -592,52 +597,59 @@ impl<A: Acceptor + Send> Server<A> {
             reap_finished_connections(&mut connections);
             // Acquire a connection permit before accepting (backpressure when at
             // `max_connections`). There is no graceful-stop channel in this build,
-            // so a plain blocking acquire is sufficient.
+            // so race only against completed connection tasks.
             let permit = match &conn_semaphore {
-                Some(semaphore) => Some(
-                    semaphore
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("connection semaphore is never closed"),
-                ),
+                Some(semaphore) => tokio::select! {
+                    Some(result) = connections.join_next(), if !connections.is_empty() => {
+                        handle_connection_join(result);
+                        continue;
+                    }
+                    permit = semaphore.clone().acquire_owned() => {
+                        Some(permit.expect("connection semaphore is never closed"))
+                    }
+                },
                 None => None,
             };
-            match acceptor.accept(fuse_policy.clone()).await {
-                Ok(Accepted {
-                    coupler,
-                    stream,
-                    fuse_config,
-                    conn_ctrl,
-                    local_addr,
-                    remote_addr,
-                    http_scheme,
-                    ..
-                }) => {
-                    let upgrade_scope = conn_ctrl.upgrade_scope();
-                    let service = service.clone();
-                    let handler = service.hyper_handler(
+            tokio::select! {
+                accepted = acceptor.accept(fuse_policy.clone()) => match accepted {
+                    Ok(Accepted {
+                        coupler,
+                        stream,
+                        fuse_config,
+                        conn_ctrl,
                         local_addr,
                         remote_addr,
                         http_scheme,
-                        fuse_config,
-                        conn_ctrl,
-                        alt_svc_h3.clone(),
-                    );
-                    let builder = builder.clone();
+                        ..
+                    }) => {
+                        let upgrade_scope = conn_ctrl.upgrade_scope();
+                        let service = service.clone();
+                        let handler = service.hyper_handler(
+                            local_addr,
+                            remote_addr,
+                            http_scheme,
+                            fuse_config,
+                            conn_ctrl,
+                            alt_svc_h3.clone(),
+                        );
+                        let builder = builder.clone();
 
-                    connections.spawn(async move {
-                        let _permit = permit;
-                        let conn = coupler.couple(stream, handler, builder, None);
-                        upgrade_scope.run(conn, std::future::pending::<()>()).await;
-                    });
-                }
-                Err(e) => {
-                    tracing::error!(error = ?e, "accept connection failed");
-                    // Back off briefly so a persistent accept error (e.g. `EMFILE`
-                    // when the process is out of file descriptors) does not spin
-                    // this loop at 100% CPU and flood the logs.
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        connections.spawn(async move {
+                            let _permit = permit;
+                            let conn = coupler.couple(stream, handler, builder, None);
+                            upgrade_scope.run(conn, std::future::pending::<()>()).await;
+                        });
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, "accept connection failed");
+                        // Back off briefly so a persistent accept error (e.g. `EMFILE`
+                        // when the process is out of file descriptors) does not spin
+                        // this loop at 100% CPU and flood the logs.
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                },
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    handle_connection_join(result);
                 }
             }
         }
@@ -1113,5 +1125,56 @@ mod tests {
             let acceptor = UnixListener::new(sock_file).bind().await;
             Server::new(acceptor).serve(Router::new()).await;
         };
+    }
+
+    #[cfg(all(feature = "server-handle", feature = "http1"))]
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn idle_server_reaps_completed_connection_tasks_without_new_arrivals() {
+        use std::time::Duration;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::conn::Acceptor;
+
+        #[handler]
+        async fn panic_handler() {
+            panic!("boom on first connection");
+        }
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let addr = acceptor.holdings()[0]
+            .local_addr
+            .clone()
+            .into_std()
+            .unwrap();
+        let server = Server::new(acceptor);
+        let handle = server.handle();
+        let server_task = tokio::spawn(server.try_serve(Router::new().get(panic_handler)));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // Wait until the server reads the request, panics inside the handler, and drops
+        // the server-side stream before dropping `client` (avoiding an early TCP RST
+        // before hyper reads the request under heavy CI load).
+        let mut sink = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.read(&mut sink)).await;
+        drop(client);
+
+        // Without sending a second connection or stopping the server, the accept loop
+        // must reap the finished task via `connections.join_next()`.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !logs_contain("connection task failed") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle server should reap finished connection task promptly");
+
+        handle.stop_forceful();
+        server_task.await.unwrap().unwrap();
     }
 }

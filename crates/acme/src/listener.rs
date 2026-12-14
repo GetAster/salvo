@@ -101,35 +101,21 @@ impl ResolvesServerCert for ManagedResolver {
 }
 
 impl AcmeMaintenance {
-    fn start(&self, before_expired: Duration, check_duration: Duration) {
+    fn start(&self, domains: Vec<String>, check_duration: Duration) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.push(certon::start_maintenance(&self.manager));
-        tasks.push(tokio::spawn(maintain_absolute_window(
-            Arc::downgrade(&self.manager),
-            before_expired,
-            check_duration,
-        )));
+        if !domains.is_empty() {
+            tasks.push(tokio::spawn(retry_missing_certificates(
+                Arc::downgrade(&self.manager),
+                domains,
+                check_duration,
+            )));
+        }
     }
 }
 
-fn within_renewal_window(cert: &certon::Certificate, before_expired: Duration) -> bool {
-    let expires: std::time::SystemTime = cert.not_after.into();
-    let begins: std::time::SystemTime = cert.not_before.into();
-    // A window longer than a short certificate's lifetime must not cause
-    // perpetual immediate issuance after replacement.
-    let window = before_expired.min(expires.duration_since(begins).unwrap_or_default() / 2);
-    expires
-        .duration_since(std::time::SystemTime::now())
-        .unwrap_or_default()
-        <= window
-}
-
-async fn maintain_absolute_window(
-    manager: Weak<certon::CertManager>,
-    before_expired: Duration,
-    check_duration: Duration,
-) {
-    let check_duration = if check_duration.is_zero()
+fn checked_interval(check_duration: Duration) -> Duration {
+    if check_duration.is_zero()
         || tokio::time::Instant::now()
             .checked_add(check_duration)
             .is_none()
@@ -137,48 +123,44 @@ async fn maintain_absolute_window(
         Duration::from_secs(10 * 60)
     } else {
         check_duration
-    };
-    let mut interval = tokio::time::interval(check_duration);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        let Some(manager) = manager.upgrade() else {
-            return;
-        };
-        // The absolute renewal window supplements upstream ARI and
-        // emergency/revocation maintenance without retaining this owner.
-        for cert in manager.cache.get_managed_certificates().await {
-            if !within_renewal_window(&cert, before_expired) {
-                continue;
-            }
-            let Some(domain) = cert.names.first() else {
-                continue;
-            };
-            if let Err(error) = renew_in_absolute_window(&manager, domain, before_expired).await {
-                tracing::warn!(domain, error = ?error, "absolute-window certificate renewal failed");
-            }
-        }
     }
 }
 
-async fn renew_in_absolute_window(
-    manager: &certon::CertManager,
-    domain: &str,
-    before_expired: Duration,
-) -> certon::Result<()> {
-    // Serialize Salvo's forced-window checks across listeners sharing storage.
-    // Refresh after taking the lock so a previous listener's replacement does
-    // not result in another forced renewal from a stale local cache snapshot.
-    let lock = certon::storage::acquire(
-        manager.storage.clone(),
-        &format!("salvo_absolute_renewal:{domain}"),
-    )
-    .await?;
-    let cert = manager.cache_certificate(domain).await?;
-    if within_renewal_window(&cert, before_expired) {
-        manager.renew(domain, true).await?;
+async fn retry_missing_certificates(
+    manager: Weak<certon::CertManager>,
+    mut domains: Vec<String>,
+    check_duration: Duration,
+) {
+    let mut backoff = Duration::from_secs(5).min(check_duration);
+    while !domains.is_empty() {
+        tokio::time::sleep(backoff).await;
+        let Some(manager) = manager.upgrade() else {
+            return;
+        };
+        let managed = manager.cache.get_managed_certificates().await;
+        domains.retain(|domain| {
+            !managed.iter().any(|cert| {
+                cert.names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(domain))
+            })
+        });
+        if domains.is_empty() {
+            return;
+        }
+        if let Err(error) = manager.manage(&domains).await {
+            tracing::warn!(?domains, error = ?error, "retrying initial ACME certificate issuance failed");
+        }
+        let mut pending = Vec::new();
+        for domain in domains {
+            if let Err(error) = manager.cache_certificate(&domain).await {
+                tracing::debug!(domain, error = ?error, "certificate still unavailable after retry");
+                pending.push(domain);
+            }
+        }
+        domains = pending;
+        backoff = backoff.saturating_mul(2).min(check_duration);
     }
-    lock.release().await
 }
 
 /// Returns the [`CryptoProvider`] used to build the ACME `ServerConfig`.
@@ -242,16 +224,15 @@ impl<T> AcmeListenerBuilder<T> {
         self
     }
 
-    /// Sets the absolute time before certificate expiry to start renewal.
-    /// The window is capped at half the certificate lifetime.
-    /// Authority ARI, revocation and emergency renewal can run earlier.
+    /// Set the remaining lifetime fraction for ordinary renewal.
+    /// See [`AcmeConfig::renewal_window_ratio`].
     #[must_use]
-    pub fn before_expired(mut self, duration: Duration) -> Self {
-        self.config_builder = self.config_builder.before_expired(duration);
+    pub fn renewal_window_ratio(mut self, ratio: f64) -> Self {
+        self.config_builder = self.config_builder.renewal_window_ratio(ratio);
         self
     }
 
-    /// Sets the interval between checks of the absolute renewal window.
+    /// Set certon's renewal check interval and the maximum initial retry delay.
     /// Defaults to ten minutes. Zero or an overflowing interval uses the default.
     #[must_use]
     pub fn check_duration(mut self, duration: Duration) -> Self {
@@ -552,9 +533,7 @@ impl<T> AcmeListenerBuilder<T> {
             .storage(storage)
             .cache(cache)
             .issuers(issuers)
-            // Absolute before_expired checks below own ordinary renewals.
-            // Keep upstream ARI/emergency/revocation safeguards enabled.
-            .renewal_window_ratio(f64::MIN_POSITIVE)
+            .renewal_window_ratio(config.renewal_window_ratio)
             .key_type(config.key_type)
             .ocsp(config.ocsp.clone());
 
@@ -568,9 +547,13 @@ impl<T> AcmeListenerBuilder<T> {
     /// Build the rustls ServerConfig backed by certon's CertResolver.
     async fn build_server_config(
         config: &AcmeConfig,
+        check_duration: Duration,
     ) -> CoreResult<(ServerConfig, Arc<AcmeMaintenance>)> {
         // Build the cert resolver backed by certon's cache.
-        let cache = certon::CertCache::new(Default::default());
+        let cache = certon::CertCache::new(certon::CacheOptions {
+            renew_check_interval: check_duration,
+            ..Default::default()
+        });
         let manager_slot: Arc<OnceLock<Weak<certon::CertManager>>> = Arc::new(OnceLock::new());
         let cert_resolver = if let Some(ref on_demand) = config.on_demand {
             let configured = if on_demand.obtain_func.is_some() {
@@ -645,7 +628,9 @@ where
 
         let acme_config = config_builder.build()?;
         let mut inner = inner.try_bind().await?;
-        let (server_config, maintenance) = Self::build_server_config(&acme_config).await?;
+        let check_duration = checked_interval(check_duration);
+        let (server_config, maintenance) =
+            Self::build_server_config(&acme_config, check_duration).await?;
         let certon_manager = &maintenance.manager;
         let server_config = Arc::new(server_config);
         let tls_acceptor = TlsAcceptor::from(server_config.clone());
@@ -697,13 +682,15 @@ where
         }
         // Certon's obtain path persists new certificates, but unlike its load
         // path does not put them in the resolver's cache.
+        let mut missing = Vec::new();
         for domain in &acme_config.domains {
             if let Err(error) = certon_manager.cache_certificate(domain).await {
+                missing.push(domain.clone());
                 tracing::warn!(domain, error = ?error, "certificate unavailable after initial management");
             }
         }
 
-        maintenance.start(acme_config.before_expired, check_duration);
+        maintenance.start(missing, check_duration);
 
         let acceptor = AcmeAcceptor::new(acme_config, server_config, inner, tls_acceptor);
         Ok(acceptor)
@@ -895,6 +882,17 @@ mod tests {
                 "mailto:second@example.com",
                 "mailto:third@example.com"
             ]
+        );
+    }
+
+    #[test]
+    fn renewal_and_initial_retries_share_a_usable_interval() {
+        let default = Duration::from_secs(600);
+        assert_eq!(checked_interval(Duration::ZERO), default);
+        assert_eq!(checked_interval(Duration::MAX), default);
+        assert_eq!(
+            checked_interval(Duration::from_secs(30)),
+            Duration::from_secs(30)
         );
     }
 }

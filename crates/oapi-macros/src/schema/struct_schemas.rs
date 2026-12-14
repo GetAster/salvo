@@ -127,9 +127,10 @@ fn transparent_schema(
         && let Some(rules) = serde_util::parse_container(attributes).map_err(Diagnostic::from)?
         && rules.is_default
     {
-        let constructor = match rules.default_path {
-            Some(path) => quote! { #path() },
-            None => quote! { Self::default() },
+        let constructor = if let Some(path) = rules.default_path {
+            quote! { #path() }
+        } else {
+            quote! { Self::default() }
         };
         features.push(Feature::Default(Default(Some(AnyValue::Json(quote! {
             (#constructor).#member
@@ -267,8 +268,11 @@ impl NamedStructSchema<'_> {
         };
         let mut type_tree = override_type_tree.as_ref().unwrap_or(type_tree);
         let is_option = type_tree.is_option();
-        while flatten && type_tree.is_option() {
-            type_tree = &type_tree.children.as_ref().expect("Option has a child")[0];
+        while flatten
+            && type_tree.is_option()
+            && let Some(child) = type_tree.children.as_deref().and_then(|c| c.first())
+        {
+            type_tree = child;
         }
 
         Ok(NamedStructFieldOptions {

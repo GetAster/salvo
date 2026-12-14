@@ -30,7 +30,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - name: Replay checked-in seeds without sanitizers
         working-directory: ./fuzz
         run: |
@@ -62,10 +64,14 @@ jobs:
           - conditional_headers
           - multipart
           - tus_state
+          - http_range
+          - flat_parser
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@2c76c034f9e32a5d6e2c104dc4df23a22476db04 # nightly
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
 
       - name: Restore reusable corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -92,7 +98,7 @@ jobs:
           cargo +nightly -V | tee -a logs/environment.log
           cargo fuzz --version | tee -a logs/environment.log
           cargo +nightly fuzz run ${{ matrix.target }} .corpus-cache/${{ matrix.target }} -- \
-            -max_total_time="$FUZZ_SECONDS" -seed=1337 -max_len=8192 \
+            -max_total_time="$FUZZ_SECONDS" -max_len=8192 \
             -rss_limit_mb=2048 -timeout=15 -print_final_stats=1 \
             -artifact_prefix=artifacts/${{ matrix.target }}/ 2>&1 | tee logs/${{ matrix.target }}.log
 

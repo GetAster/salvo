@@ -1,13 +1,20 @@
 //! Request body extractors for the API operation.
 
-pub use salvo_core::extract::{FormBody, FormFile, FormFiles, JsonBody};
+pub use salvo_core::extract::{FormBody, JsonBody};
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+pub use salvo_core::extract::{FormFile, FormFiles};
 use serde::Deserialize;
 
 use crate::endpoint::EndpointArgRegister;
+#[cfg(feature = "multipart")]
 use crate::schema::AllOf;
+use crate::schema::AnyOf;
+#[cfg(feature = "multipart")]
+use crate::{Array, BasicType, KnownFormat, SchemaFormat};
 use crate::{
-    Array, BasicType, Components, Content, KnownFormat, Object, Operation, RefOr, RequestBody,
-    Required, Schema, SchemaFormat, ToRequestBody, ToSchema,
+    Components, Content, Object, Operation, RefOr, RequestBody, Required, Schema, ToRequestBody,
+    ToSchema,
 };
 
 // Resolve only the outer schema: nested references (including recursive types)
@@ -33,6 +40,7 @@ fn resolve_form_schema(components: &Components, schema: RefOr<Schema>) -> RefOr<
     schema
 }
 
+#[cfg(feature = "multipart")]
 fn is_field_group(object: &Object) -> bool {
     let mut shape = object.clone();
     shape.properties.clear();
@@ -40,6 +48,7 @@ fn is_field_group(object: &Object) -> bool {
     shape == Object::new()
 }
 
+#[cfg(feature = "multipart")]
 fn merge_form_schemas(
     components: &Components,
     left: RefOr<Schema>,
@@ -74,6 +83,7 @@ fn merge_form_schemas(
     AllOf::new().item(left).item(right).into()
 }
 
+#[cfg(feature = "multipart")]
 fn register_form_schema<'a>(
     components: &Components,
     operation: &'a mut Operation,
@@ -97,6 +107,8 @@ fn register_form_schema<'a>(
     Some(request_body)
 }
 
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
 impl EndpointArgRegister for FormFile {
     fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
         let schema = Schema::from(
@@ -117,6 +129,8 @@ impl EndpointArgRegister for FormFile {
     }
 }
 
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
 impl EndpointArgRegister for FormFiles {
     fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
         let schema = Schema::from(
@@ -139,20 +153,57 @@ impl EndpointArgRegister for FormFiles {
     }
 }
 
+fn register_form_body(
+    components: &Components,
+    operation: &mut Operation,
+    schema: RefOr<Schema>,
+    required: Required,
+) {
+    #[cfg(feature = "multipart")]
+    let Some(body) = register_form_schema(components, operation, schema.clone()) else {
+        return;
+    };
+    #[cfg(not(feature = "multipart"))]
+    let Some(body) = ({
+        let _ = components;
+        match operation
+            .request_body
+            .get_or_insert_with(|| RequestBody::new().into())
+        {
+            RefOr::Type(request_body) => Some(request_body),
+            RefOr::Ref(_) => None,
+        }
+    }) else {
+        return;
+    };
+    if required == Required::True {
+        body.required = Some(Required::True);
+    } else {
+        body.required.get_or_insert(required);
+    }
+    body.description = Some("Extract form format data from request.".into());
+    body.contents.insert(
+        "application/x-www-form-urlencoded".into(),
+        Content::new(schema),
+    );
+}
+
 impl<'de, T> ToRequestBody for FormBody<T>
 where
     T: Deserialize<'de> + ToSchema,
 {
     fn to_request_body(components: &mut Components) -> RequestBody {
         let schema = T::to_schema(components);
-        RequestBody::new()
+        let body = RequestBody::new()
             .required(Required::True)
             .description("Extract form format data from request.")
             .add_content(
                 "application/x-www-form-urlencoded",
                 Content::new(schema.clone()),
-            )
-            .add_content("multipart/form-data", Content::new(schema))
+            );
+        #[cfg(feature = "multipart")]
+        let body = body.add_content("multipart/form-data", Content::new(schema));
+        body
     }
 }
 
@@ -162,15 +213,7 @@ where
 {
     fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
         let schema = T::to_schema(components);
-        let Some(body) = register_form_schema(components, operation, schema.clone()) else {
-            return;
-        };
-        body.required = Some(Required::True);
-        body.description = Some("Extract form format data from request.".into());
-        body.contents.insert(
-            "application/x-www-form-urlencoded".into(),
-            Content::new(schema),
-        );
+        register_form_body(components, operation, schema, Required::True);
     }
 }
 
@@ -199,6 +242,82 @@ where
     }
 }
 
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+impl EndpointArgRegister for Option<FormFile> {
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Object::with_type(BasicType::String)
+                    .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description
+            .get_or_insert_with(|| "Upload a file.".into());
+    }
+}
+
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+impl EndpointArgRegister for Option<FormFiles> {
+    fn register(components: &mut Components, operation: &mut Operation, arg: &str) {
+        let schema = Schema::from(
+            Object::new().property(
+                arg,
+                Array::new().items(Schema::from(
+                    Object::with_type(BasicType::String)
+                        .format(SchemaFormat::KnownFormat(KnownFormat::Binary)),
+                )),
+            ),
+        );
+        let Some(body) = register_form_schema(components, operation, schema) else {
+            return;
+        };
+        body.required.get_or_insert(Required::False);
+        body.description
+            .get_or_insert_with(|| "Upload files.".into());
+    }
+}
+
+fn optional_form_schema(components: &Components, schema: RefOr<Schema>) -> RefOr<Schema> {
+    match resolve_form_schema(components, schema.clone()) {
+        RefOr::Type(Schema::Object(mut object)) => {
+            object.required.clear();
+            RefOr::Type(Schema::Object(object))
+        }
+        _ => AnyOf::new().item(schema).item(Object::new()).into(),
+    }
+}
+
+impl<'de, T> EndpointArgRegister for Option<FormBody<T>>
+where
+    T: Deserialize<'de> + ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        let schema = T::to_schema(components);
+        let optional_schema = optional_form_schema(components, schema);
+        register_form_body(components, operation, optional_schema, Required::False);
+    }
+}
+
+impl<'de, T> EndpointArgRegister for Option<JsonBody<T>>
+where
+    T: Deserialize<'de> + ToSchema,
+{
+    fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
+        let request_body = JsonBody::<T>::to_request_body(components).required(Required::False);
+        let _ = <T as ToSchema>::to_schema(components);
+        if !matches!(operation.request_body, Some(RefOr::Ref(_))) {
+            operation.request_body = Some(request_body.into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use assert_json_diff::assert_json_eq;
@@ -206,6 +325,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_file_fields_accumulate_and_remain_required() {
         let mut components = Components::new();
@@ -225,6 +345,7 @@ mod tests {
         assert_eq!(body["required"], true);
     }
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_form_and_files_merge_in_either_parameter_order() {
         #[derive(Deserialize)]
@@ -281,6 +402,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_schema_preserves_external_and_cyclic_references() {
         let mut components = Components::new();
@@ -312,21 +434,30 @@ mod tests {
     fn test_form_body_to_request_body() {
         let mut components = Components::default();
         let request_body = FormBody::<String>::to_request_body(&mut components);
-        assert_json_eq!(
-            request_body,
-            json!({
-                "required": true,
-                "description": "Extract form format data from request.",
-                "content": {
-                    "application/x-www-form-urlencoded": {
-                        "schema": { "type": "string" }
-                    },
-                    "multipart/form-data": {
-                        "schema": { "type": "string" }
-                    }
+        #[cfg(feature = "multipart")]
+        let expected = json!({
+            "required": true,
+            "description": "Extract form format data from request.",
+            "content": {
+                "application/x-www-form-urlencoded": {
+                    "schema": { "type": "string" }
+                },
+                "multipart/form-data": {
+                    "schema": { "type": "string" }
                 }
-            })
-        );
+            }
+        });
+        #[cfg(not(feature = "multipart"))]
+        let expected = json!({
+            "required": true,
+            "description": "Extract form format data from request.",
+            "content": {
+                "application/x-www-form-urlencoded": {
+                    "schema": { "type": "string" }
+                }
+            }
+        });
+        assert_json_eq!(request_body, expected);
     }
 
     #[test]
@@ -335,24 +466,36 @@ mod tests {
         let mut operation = Operation::new();
         FormBody::<String>::register(&mut components, &mut operation, "arg");
 
-        assert_json_eq!(
-            operation,
-            json!({
-                "requestBody": {
-                    "content": {
-                        "application/x-www-form-urlencoded": {
-                            "schema": { "type": "string" }
-                        },
-                        "multipart/form-data": {
-                            "schema": { "type": "string" }
-                        }
+        #[cfg(feature = "multipart")]
+        let expected = json!({
+            "requestBody": {
+                "content": {
+                    "application/x-www-form-urlencoded": {
+                        "schema": { "type": "string" }
                     },
-                    "required": true,
-                "description": "Extract form format data from request."
+                    "multipart/form-data": {
+                        "schema": { "type": "string" }
+                    }
                 },
-                "responses": {}
-            })
-        );
+                "required": true,
+                "description": "Extract form format data from request."
+            },
+            "responses": {}
+        });
+        #[cfg(not(feature = "multipart"))]
+        let expected = json!({
+            "requestBody": {
+                "content": {
+                    "application/x-www-form-urlencoded": {
+                        "schema": { "type": "string" }
+                    }
+                },
+                "required": true,
+                "description": "Extract form format data from request."
+            },
+            "responses": {}
+        });
+        assert_json_eq!(operation, expected);
     }
 
     #[test]
@@ -394,5 +537,49 @@ mod tests {
                 "responses": {}
             })
         );
+    }
+
+    #[cfg(feature = "multipart")]
+    #[test]
+    fn optional_form_body_merged_with_required_file_keeps_form_fields_optional() {
+        #[derive(Deserialize)]
+        struct OptionalFields;
+        impl ToSchema for OptionalFields {
+            fn to_schema(components: &mut Components) -> RefOr<Schema> {
+                components.schemas.insert(
+                    "OptionalFields",
+                    Object::new()
+                        .property("title", Object::with_type(BasicType::String))
+                        .required("title")
+                        .additional_properties(crate::schema::AdditionalProperties::FreeForm(
+                            false,
+                        )),
+                );
+                crate::Ref::from_schema_name("OptionalFields").into()
+            }
+        }
+
+        for file_first in [false, true] {
+            let mut components = Components::new();
+            let mut operation = Operation::new();
+            if file_first {
+                FormFile::register(&mut components, &mut operation, "cover");
+            }
+            Option::<FormBody<OptionalFields>>::register(&mut components, &mut operation, "fields");
+            if !file_first {
+                FormFile::register(&mut components, &mut operation, "cover");
+            }
+
+            let body = serde_json::to_value(operation.request_body.unwrap()).unwrap();
+            assert_eq!(body["required"], true, "file_first={file_first}");
+            let schema = &body["content"]["multipart/form-data"]["schema"];
+            assert_eq!(schema["properties"]["title"]["type"], "string");
+            assert_eq!(schema["properties"]["cover"]["format"], "binary");
+            assert_eq!(schema["required"], json!(["cover"]));
+
+            // Component schema itself must keep its original required fields intact.
+            let stored = serde_json::to_value(&components.schemas["OptionalFields"]).unwrap();
+            assert_eq!(stored["required"], json!(["title"]));
+        }
     }
 }

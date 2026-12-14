@@ -8,7 +8,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use enumflags2::{BitFlags, bitflags};
 use headers::*;
@@ -25,8 +25,11 @@ use crate::http::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use crate::http::mime::{detect_text_mime, fill_mime_charset_if_need, is_charset_required_mime};
-use crate::http::{HttpRange, Method, Request, Response, StatusCode, StatusError};
-use crate::{Depot, Error, Result, Writer, async_trait};
+use crate::http::{
+    HttpRange, Method, Request, Response, StatusCode, StatusError, http_date_encodable,
+    http_date_precision,
+};
+use crate::{Depot, Error, Result, Writer};
 
 const CHUNK_SIZE: u64 = 1024 * 1024;
 const PRELOAD_THRESHOLD: u64 = 1024 * 1024;
@@ -386,7 +389,7 @@ impl NamedFileBuilder {
         // Determine what charset detection is needed before the blocking call.
         let inferred_mime = content_type
             .clone()
-            .or_else(|| mime_infer::from_path(&path).first());
+            .or_else(|| mime_infer::from_last_extension(&path).first());
         // When a content encoding is set, the on-disk bytes are the *encoded*
         // (e.g. gzip) payload of a precompressed sidecar file. Sniffing a charset
         // or text mime from those compressed bytes yields a bogus result (the
@@ -803,18 +806,6 @@ impl NamedFile {
         self.modified
     }
 
-    fn encodable_last_modified(&self, mtime: SystemTime) -> Option<SystemTime> {
-        if let Err(err) = mtime.duration_since(UNIX_EPOCH) {
-            tracing::warn!(
-                error = ?err,
-                path = %self.path.display(),
-                "skip file last-modified header for modification time before unix epoch"
-            );
-            None
-        } else {
-            Some(mtime)
-        }
-    }
     /// Specifies whether to use Last-Modified or not.
     ///
     /// Default is true.
@@ -905,7 +896,7 @@ impl NamedFile {
                 etag.as_ref()
                     .is_some_and(|etag| if_range == IfRange::etag(etag.clone()))
                     || last_modified
-                        .and_then(|mtime| self.encodable_last_modified(mtime))
+                        .filter(http_date_encodable)
                         .is_some_and(|mtime| if_range == IfRange::date(mtime))
             });
 
@@ -951,7 +942,7 @@ impl NamedFile {
             res.headers_mut()
                 .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         }
-        if let Some(lm) = last_modified.and_then(|lm| self.encodable_last_modified(lm)) {
+        if let Some(lm) = last_modified.filter(http_date_encodable) {
             res.headers_mut().typed_insert(LastModified::from(lm));
         }
         if let Some(etag) = etag {
@@ -1104,7 +1095,6 @@ impl NamedFile {
     }
 }
 
-#[async_trait]
 impl Writer for NamedFile {
     async fn write(self, req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         self.send_with_method(req.method(), req.headers(), res)
@@ -1123,19 +1113,6 @@ impl Deref for NamedFile {
 impl DerefMut for NamedFile {
     fn deref_mut(&mut self) -> &mut File {
         &mut self.file
-    }
-}
-
-fn http_date_precision(time: SystemTime) -> SystemTime {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(dur) => UNIX_EPOCH + Duration::from_secs(dur.as_secs()),
-        Err(err) => {
-            let dur = err.duration();
-            let secs = dur.as_secs() + u64::from(dur.subsec_nanos() > 0);
-            UNIX_EPOCH
-                .checked_sub(Duration::from_secs(secs))
-                .unwrap_or(time)
-        }
     }
 }
 
@@ -1173,6 +1150,8 @@ fn none_match(etag: Option<&ETag>, req_headers: &HeaderMap) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[tokio::test]

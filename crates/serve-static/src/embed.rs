@@ -7,8 +7,8 @@ use rust_embed::{EmbeddedFile, Metadata, RustEmbed};
 use salvo_core::fs::extension_content_encoding;
 use salvo_core::handler::Handler;
 use salvo_core::http::header::{
-    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
-    X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH, IF_RANGE, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use salvo_core::http::headers::{
     ContentLength, ContentRange, ETag, HeaderMapExt, IfMatch, IfRange,
@@ -127,16 +127,10 @@ fn render_embedded_data(
         .and_then(|extension| extension.to_str())
         .and_then(extension_content_encoding)
         .filter(|_| !res.headers().contains_key(CONTENT_ENCODING));
-    let set_inferred_encoding = |res: &mut Response| {
-        if let Some(encoding) = inferred_encoding {
-            res.headers_mut()
-                .insert(CONTENT_ENCODING, HeaderValue::from_static(encoding));
-        }
-    };
 
     // Determine Content-Type once
     let content_type =
-        if let Some(mut mime) = mime.or_else(|| mime_infer::from_path(req.uri().path()).first()) {
+        if let Some(mut mime) = mime.or_else(|| mime_infer::from_last_extension(req.uri().path()).first()) {
             // Encoded bytes cannot tell us the charset of the decoded text.
             if inferred_encoding.is_none() && !res.headers().contains_key(CONTENT_ENCODING) {
                 fill_mime_charset_if_need(&mut mime, &data);
@@ -153,6 +147,17 @@ fn render_embedded_data(
             .parse()
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
+    let force_attachment = is_scriptable_xml(&content_type);
+    let set_inferred_encoding = |res: &mut Response| {
+        if let Some(encoding) = inferred_encoding {
+            res.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static(encoding));
+        }
+        if force_attachment && !res.headers().contains_key(CONTENT_DISPOSITION) {
+            res.headers_mut()
+                .insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+        }
+    };
     res.headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 
@@ -392,7 +397,7 @@ where
 
         match embedded_file {
             Some(file) => {
-                let mime = mime_infer::from_path(&*key_path).first();
+                let mime = mime_infer::from_last_extension(&*key_path).first();
                 render_embedded_data(file.data, &file.metadata, req, res, mime, &key_path);
             }
             None => {
@@ -638,4 +643,40 @@ mod tests {
         // contains a comma still matches the first.
         assert!(if_none_match_matches("\"0a1b2c3d\", \"x,y\"", hash));
     }
+
+    #[tokio::test]
+    async fn embedded_svg_and_xml_default_to_attachment_disposition() {
+        use rust_embed::RustEmbed;
+        use salvo_core::http::header::CONTENT_DISPOSITION;
+        use salvo_core::prelude::*;
+        use salvo_core::test::TestClient;
+
+        #[derive(RustEmbed)]
+        #[folder = "test/static/"]
+        struct Assets;
+
+        let service =
+            Service::new(Router::with_path("{**path}").get(super::StaticEmbed::<Assets>::new()));
+        let svg = TestClient::get("http://localhost/logo.svgz")
+            .send(&service)
+            .await;
+        assert_eq!(svg.status_code, Some(StatusCode::OK));
+        assert_eq!(svg.headers()[CONTENT_DISPOSITION], "attachment");
+
+        let txt = TestClient::get("http://localhost/test1.txt")
+            .send(&service)
+            .await;
+        assert_eq!(txt.status_code, Some(StatusCode::OK));
+        assert!(!txt.headers().contains_key(CONTENT_DISPOSITION));
+    }
+}
+
+fn is_scriptable_xml(content_type: &Mime) -> bool {
+    let subtype = content_type.subtype().as_str();
+    content_type.suffix() == Some(mime::XML)
+        || subtype
+            .split_once('-')
+            .map_or(subtype, |(head, _)| head)
+            .eq_ignore_ascii_case("xml")
+        || subtype.eq_ignore_ascii_case("xsl")
 }

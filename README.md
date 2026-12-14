@@ -170,29 +170,6 @@ let listener = TcpListener::new("0.0.0.0:443")
     .quinn("0.0.0.0:443"); // HTTP/3 support
 ```
 
-## CLI Tool
-
-```bash
-cargo install salvo-cli
-salvo new my_project
-```
-
-## Learn More
-
-- [Official Website](https://salvo.rs)
-- [API Documentation](https://docs.rs/salvo)
-- [Examples](./examples/)
-- [mTLS authentication and certificate-based authorization](./examples/mtls-rustls/)
-- [MCP server using the Rust SDK and Tower compatibility](./examples/mcp/)
-- [Feature-specific crates](./crates/)
-
-## Recommended Projects
-
-- **[Savhub](https://github.com/savhub-ai/savhub)** - Easily manage your AI skills. A platform built with Salvo for organizing and sharing AI capabilities.
-- **[Palpo](https://github.com/palpo-matrix-server/palpo)** - A Matrix server implementation in Rust, powered by Salvo.
-
-Check out the full list of community projects in our [ECOSYSTEM.md](./ECOSYSTEM.md).
-
 ## Performance
 
 Salvo consistently ranks among the fastest Rust web frameworks:

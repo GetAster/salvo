@@ -6,7 +6,7 @@ use serde::de::value::Error as DeError;
 use thiserror::Error;
 
 use crate::http::{Request, Response, StatusError};
-use crate::{BoxedError, Depot, Writer, async_trait};
+use crate::{BoxedError, Depot, Writer};
 
 /// Result type with `ParseError` as its error type.
 pub type ParseResult<T> = Result<T, ParseError>;
@@ -77,6 +77,8 @@ pub enum ParseError {
     InvalidRange,
 
     /// A multra error. Variant name is kept for backward compatibility.
+    #[cfg(feature = "multipart")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
     #[error("multra error: {0}")]
     Multer(#[source] multra::Error),
 
@@ -101,19 +103,15 @@ pub enum ParseError {
     Other(BoxedError),
 }
 
+#[cfg(feature = "multipart")]
 impl From<multra::Error> for ParseError {
     fn from(error: multra::Error) -> Self {
         let mut source: &(dyn std::error::Error + 'static) = &error;
         loop {
             if source.is::<http_body_util::LengthLimitError>()
-                || matches!(
-                    source.downcast_ref::<multra::Error>(),
-                    Some(
-                        multra::Error::FieldSizeExceeded { .. }
-                            | multra::Error::StreamSizeExceeded { .. }
-                            | multra::Error::HeadersSizeExceeded { .. }
-                    )
-                )
+                || source
+                    .downcast_ref::<multra::Error>()
+                    .is_some_and(multra::Error::is_limit_exceeded)
             {
                 return Self::PayloadTooLarge;
             }
@@ -141,7 +139,6 @@ impl ParseError {
     }
 }
 
-#[async_trait]
 impl Writer for ParseError {
     async fn write(self, _req: &mut Request, _depot: &mut Depot, res: &mut Response) {
         let status = match &self {
@@ -157,6 +154,7 @@ mod tests {
     use super::*;
     use crate::prelude::*;
 
+    #[cfg(feature = "multipart")]
     #[test]
     fn multipart_native_limits_are_payload_too_large() {
         for error in [
@@ -165,7 +163,11 @@ mod tests {
                 field_name: None,
             },
             multra::Error::StreamSizeExceeded { limit: 1 },
+            multra::Error::PreambleSizeExceeded { limit: 1 },
+            multra::Error::EpilogueSizeExceeded { limit: 1 },
             multra::Error::HeadersSizeExceeded { limit: 1 },
+            multra::Error::BoundaryPaddingSizeExceeded { limit: 1 },
+            multra::Error::FieldCountExceeded { limit: 1 },
         ] {
             assert!(matches!(
                 ParseError::from(error),

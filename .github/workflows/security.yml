@@ -38,7 +38,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-audit
         with:
           tool: cargo-audit
@@ -65,7 +67,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - name: Verify the rustls minimum without workspace dev dependencies
         shell: bash
         run: |
@@ -92,19 +96,14 @@ jobs:
         workspace: ['.', 'examples', 'fuzz']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - uses: taiki-e/install-action@28bfb437c78d9b7ea8650351357e3eb8c0be2672 # cargo-audit
         with:
           tool: cargo-audit
       - name: Verify audit findings remain non-blocking
         run: python3 .github/scripts/test_audit_policy.py
-      - name: Remind maintainers to review the rsa advisory exception
-        run: |
-          python3 - <<'PY'
-          import datetime
-          if datetime.datetime.now(datetime.timezone.utc).date() > datetime.date(2027, 1, 23):
-              print('::warning file=.cargo/audit.toml::Review the rsa advisory exception; the review date has passed.')
-          PY
       - name: Resolve dependencies
         run: cargo generate-lockfile --manifest-path '${{ matrix.workspace }}/Cargo.toml'
       - name: Audit dependencies (warnings only)

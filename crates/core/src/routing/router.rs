@@ -27,6 +27,19 @@ pub struct Router {
     extensions: http::Extensions,
 }
 
+#[derive(Clone, Copy)]
+enum DetectMode<'a> {
+    Exact,
+    Probe(&'a Method),
+    HeadFallback,
+}
+
+fn include_implicit_head(methods: &mut Vec<Method>) {
+    if methods.contains(&Method::GET) && !methods.contains(&Method::HEAD) {
+        methods.push(Method::HEAD);
+    }
+}
+
 struct DetectFrame<'a> {
     router: &'a Router,
     next_child: usize,
@@ -85,6 +98,7 @@ impl Router {
     /// Router extensions are for construction and introspection. They are not
     /// copied into request extensions or consulted while routing requests.
     #[inline]
+    #[must_use]
     pub fn extensions(&self) -> &http::Extensions {
         &self.extensions
     }
@@ -140,7 +154,19 @@ impl Router {
         if !path_state.is_valid_path() {
             return None;
         }
-        self.detect_with_method(req, path_state, None).await
+        self.detect_mode(req, path_state, DetectMode::Exact).await
+    }
+
+    pub(crate) async fn detect_head_fallback(
+        &self,
+        req: &mut Request,
+        path_state: &mut PathState<'_>,
+    ) -> Option<DetectMatched> {
+        if !path_state.is_valid_path() {
+            return None;
+        }
+        self.detect_mode(req, path_state, DetectMode::HeadFallback)
+            .await
     }
 
     /// Discover only methods whose complete route can be checked without
@@ -194,6 +220,7 @@ impl Router {
             if let Some((parent, _)) = stack.last() {
                 parent.rollback(&mut path_state);
             } else {
+                include_implicit_head(&mut allowed);
                 allowed.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
                 allowed.dedup();
                 return Some(allowed);
@@ -228,11 +255,15 @@ impl Router {
             {
                 // These built-ins ignore the hypothetical method. A path with
                 // an opaque character checker returns None without invoking it.
-                if filter
-                    .filter_for_method(req, path_state, &Method::GET)
-                    .await
-                    != Some(true)
-                {
+                let matched = match filter.filter_for_method_sync(req, path_state, &Method::GET) {
+                    Some(res) => res,
+                    None => {
+                        filter
+                            .filter_for_method(req, path_state, &Method::GET)
+                            .await
+                    }
+                };
+                if matched != Some(true) {
                     return Some(false);
                 }
             } else {
@@ -260,23 +291,26 @@ impl Router {
         for method in methods {
             let mut state = PathState::from_borrowed_path(path);
             if self
-                .detect_with_method(req, &mut state, Some(&method))
+                .detect_mode(req, &mut state, DetectMode::Probe(&method))
                 .await
                 .is_some()
             {
                 allowed.push(method);
             }
         }
+        include_implicit_head(&mut allowed);
+        allowed.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        allowed.dedup();
         allowed
     }
 
-    async fn detect_with_method(
+    async fn detect_mode(
         &self,
         req: &mut Request,
         path_state: &mut PathState<'_>,
-        method: Option<&Method>,
+        mode: DetectMode<'_>,
     ) -> Option<DetectMatched> {
-        if !self.filters_match(req, path_state, method).await {
+        if !self.filters_match(req, path_state, mode).await {
             return None;
         }
 
@@ -296,7 +330,7 @@ impl Router {
             };
 
             if let Some(child) = child {
-                if child.filters_match(req, path_state, method).await {
+                if child.filters_match(req, path_state, mode).await {
                     stack.push(DetectFrame::new(child, path_state));
                 } else {
                     stack
@@ -318,11 +352,8 @@ impl Router {
             }
 
             stack.pop();
-            if let Some(parent) = stack.last() {
-                parent.rollback(path_state);
-            } else {
-                return None;
-            }
+            let parent = stack.last()?;
+            parent.rollback(path_state);
         }
     }
 
@@ -330,13 +361,28 @@ impl Router {
         &self,
         req: &mut Request,
         path_state: &mut PathState<'_>,
-        method: Option<&Method>,
+        mode: DetectMode<'_>,
     ) -> bool {
         for filter in &self.filters {
-            let matched = if let Some(method) = method {
-                filter.filter_for_method(req, path_state, method).await == Some(true)
-            } else {
-                filter.filter(req, path_state).await
+            let matched = match mode {
+                DetectMode::Exact => match filter.filter_sync(req, path_state) {
+                    Some(matched) => matched,
+                    None => filter.filter(req, path_state).await,
+                },
+                DetectMode::Probe(method) => {
+                    match filter.filter_for_method_sync(req, path_state, method) {
+                        Some(res) => res == Some(true),
+                        None => {
+                            filter.filter_for_method(req, path_state, method).await == Some(true)
+                        }
+                    }
+                }
+                DetectMode::HeadFallback => {
+                    match filter.filter_head_fallback_sync(req, path_state) {
+                        Some(matched) => matched,
+                        None => filter.filter_head_fallback(req, path_state).await,
+                    }
+                }
             };
             if !matched {
                 return false;

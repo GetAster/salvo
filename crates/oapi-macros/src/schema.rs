@@ -120,7 +120,7 @@ impl TryToTokens for ToSchema<'_> {
 
                         Ok(quote! {
                             if ::std::any::TypeId::of::<Self>() == ::std::any::TypeId::of::<#ty>() {
-                                name = Some(#oapi::oapi::naming::assign_name::<#ty>(#oapi::oapi::naming::NameRule::Force(#name)));
+                                name = Some(components.assign_name::<#ty>(#oapi::oapi::naming::NameRule::Force(#name)));
                             }
                         })
                     })
@@ -294,17 +294,17 @@ impl TryToTokens for ToSchema<'_> {
                     quote! {
                         let mut name = None;
                         #type_aliases
-                        let name = name.unwrap_or_else(||#oapi::oapi::naming::assign_name::<#ident #ty_generics>(#name_rule));
+                        let name = name.unwrap_or_else(|| components.assign_name::<#ident #ty_generics>(#name_rule));
                     }
                 } else {
                     quote! {
                         #generic_type_registrations
-                        let name = #oapi::oapi::naming::assign_name::<#ident #ty_generics>(#name_rule);
+                        let name = components.assign_name::<#ident #ty_generics>(#name_rule);
                     }
                 };
                 quote! {
                     #name_tokens
-                    let ref_or = #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::new(format!("#/components/schemas/{}", name)));
+                    let ref_or = #oapi::oapi::RefOr::Ref(#oapi::oapi::Ref::from_schema_name(&name));
                     if !components.schemas.contains_key(&name) {
                         #oapi::oapi::schema::register_schema(components, name, |components| {
                             (#variant_tokens).into()

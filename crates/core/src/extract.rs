@@ -77,7 +77,10 @@ mod parameter;
 pub use parameter::CookieParam;
 pub use parameter::{HeaderParam, PathParam, QueryParam};
 mod payload;
-pub use payload::{FormBody, FormFile, FormFiles, JsonBody};
+pub use payload::{FormBody, JsonBody};
+#[cfg(feature = "multipart")]
+#[cfg_attr(docsrs, doc(cfg(feature = "multipart")))]
+pub use payload::{FormFile, FormFiles};
 mod case;
 use std::fmt::Debug;
 
@@ -119,16 +122,38 @@ pub trait Extractible<'ex> {
     }
 }
 
+fn map_optional_extract<T, E: std::any::Any>(
+    result: Result<T, E>,
+) -> Result<Option<T>, ParseError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) => {
+            if let Some(parse_err) = (&err as &dyn std::any::Any).downcast_ref::<ParseError>() {
+                match parse_err {
+                    ParseError::PayloadTooLarge => return Err(ParseError::PayloadTooLarge),
+                    ParseError::Io(e) => return Err(ParseError::other(e.to_string())),
+                    ParseError::Hyper(e) => return Err(ParseError::other(e.to_string())),
+                    #[cfg(feature = "multipart")]
+                    ParseError::Multer(e) => return Err(ParseError::other(e.to_string())),
+                    ParseError::Utf8(e) => return Err(ParseError::Utf8(*e)),
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
 impl<'ex, T> Extractible<'ex> for Option<T>
 where
-    T: Extractible<'ex> + ::serde::de::Deserialize<'ex>,
+    T: Extractible<'ex>,
 {
     fn metadata() -> &'static Metadata {
         T::metadata()
     }
     #[allow(refining_impl_trait)]
     async fn extract(req: &'ex mut Request, depot: &'ex mut Depot) -> Result<Self, ParseError> {
-        Ok(T::extract(req, depot).await.ok())
+        map_optional_extract(T::extract(req, depot).await)
     }
     #[allow(refining_impl_trait)]
     fn extract_with_arg(
@@ -136,9 +161,7 @@ where
         depot: &'ex mut Depot,
         arg: &str,
     ) -> impl Future<Output = Result<Self, ParseError>> + Send {
-        futures_util::FutureExt::map(T::extract_with_arg(req, depot, arg), |result| {
-            Ok(result.ok())
-        })
+        futures_util::FutureExt::map(T::extract_with_arg(req, depot, arg), map_optional_extract)
     }
 }
 

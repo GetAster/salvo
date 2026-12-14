@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use salvo::prelude::*;
 use salvo::proto::webtransport;
+use salvo_http3::ConnectionState;
+use salvo_http3::error::{Code, StreamError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::pin;
 
@@ -44,19 +46,28 @@ async fn send_chunked(mut send: impl AsyncWrite + Unpin, data: Bytes) -> anyhow:
 }
 
 #[handler]
-async fn connect(req: &mut Request) -> Result<(), salvo::Error> {
-    let session = req.web_transport_mut().await.unwrap();
+async fn connect(req: &mut Request, res: &mut Response) -> Result<(), salvo::Error> {
+    if req.method() != salvo::http::Method::CONNECT {
+        res.add_header(salvo::http::header::ALLOW, "CONNECT", true)?;
+        return Err(StatusError::method_not_allowed().into());
+    }
+    let session = req.web_transport_mut().await?;
     let session_id = session.session_id();
 
     // This will open a bidirectional stream and send a message to the client right after
     // connecting!
-    let stream = session.open_bi(session_id).await?;
+    let stream = session.open_bi().await?;
     let mut datagram_reader = session.datagram_reader();
     let mut datagram_sender = session.datagram_sender();
 
     tokio::spawn(async move {
         log_result!(open_bidi_test(stream).await);
     });
+    // A pending accept may already own a stream while it waits for its first frame.
+    // Other events must not drop that accept or start reading from a different stream.
+    let accepting_bi = session.incoming().accept_bi();
+    pin!(accepting_bi);
+    let mut listen_for_bi = true;
     loop {
         tokio::select! {
             datagram = datagram_reader.read_datagram() => {
@@ -71,20 +82,35 @@ async fn connect(req: &mut Request) -> Result<(), salvo::Error> {
                 let datagram = datagram.into_payload();
                 datagram_sender.send_datagram(datagram)?;
             }
-            uni_stream = session.accept_uni() => {
-                let (id, stream) = uni_stream?.unwrap();
+            uni_stream = session.incoming().accept_uni() => {
+                let Some((id, stream)) = uni_stream? else { break };
+                if id != session_id {
+                    continue;
+                }
 
-                let send = session.open_uni(id).await?;
+                let send = session.open_uni().await?;
                 tokio::spawn( async move { log_result!(echo_stream(send, stream).await); });
             }
-            stream = session.accept_bi() => {
-                if let Some(webtransport::server::AcceptedBi::BidiStream(_, stream)) = stream? {
-                    let (send, recv) = salvo::proto::quic::BidiStream::split(stream);
-                    tokio::spawn( async move { log_result!(echo_stream(send, recv).await); });
+            stream = &mut accepting_bi, if listen_for_bi => {
+                match stream {
+                    Ok(Some(webtransport::server::AcceptedBi::BidiStream(id, stream))) if id == session_id => {
+                        let (send, recv) = salvo::proto::quic::BidiStream::split(stream);
+                        tokio::spawn( async move { log_result!(echo_stream(send, recv).await); });
+                    }
+                    // GOAWAY drains the HTTP/3 listener. The other session traffic
+                    // can continue until the transport itself closes.
+                    Ok(None) if session.is_closing() => {
+                        listen_for_bi = false;
+                        continue;
+                    }
+                    // An individual stream can finish before sending its type.
+                    Err(StreamError::StreamError { code, .. }) if code == Code::H3_REQUEST_INCOMPLETE => {}
+                    Ok(Some(webtransport::server::AcceptedBi::BidiStream(_, _)))
+                    | Ok(Some(webtransport::server::AcceptedBi::Request(_, _))) => {}
+                    Ok(None) => break,
+                    Err(error) => return Err(error.into()),
                 }
-            }
-            else => {
-                break
+                accepting_bi.set(session.incoming().accept_bi());
             }
         }
     }
@@ -138,3 +164,7 @@ async fn main() {
     Server::new(acceptor).serve(router).await;
     http_task.abort();
 }
+
+#[cfg(test)]
+#[path = "../../webtransport/src/interleaving_test.rs"]
+mod interleaving_test;

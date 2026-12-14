@@ -193,10 +193,13 @@ pub trait DataStore: Send + Sync + 'static {
     /// Declares the final upload length for an upload created with deferred length.
     async fn declare_upload_length(&self, id: &str, length: u64) -> TusResult<()>;
 
-    /// Deletes expired uploads and returns the number of removed uploads.
-    async fn delete_expired(&self) -> TusResult<u32> {
-        Ok(0)
-    }
+    /// Deletes expired unfinished uploads and returns the number removed.
+    ///
+    /// Acquire the service's exclusive lock for each candidate and check expiry
+    /// and completion again under that lock before removal. Backends with a
+    /// single atomic conditional delete may provide equivalent coordination.
+    /// Stores without expiration support should explicitly return `Ok(0)`.
+    async fn delete_expired(&self, locker: &dyn crate::Locker) -> TusResult<u32>;
     /// Returns the expiration duration for unfinished uploads.
     ///
     /// Completed resource retention is a separate backend policy. The tus

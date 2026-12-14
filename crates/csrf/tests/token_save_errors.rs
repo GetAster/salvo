@@ -82,6 +82,7 @@ async fn token_save_failure_stops_initial_issuance_and_rotation() {
                         },
                         HeaderFinder::new("x-csrf-token"),
                     )
+                    .token_masking(false)
                     .rotation_policy(CsrfRotationPolicy::PerRequest),
                 )
                 .goal(Application(called.clone())),
@@ -118,6 +119,7 @@ async fn successful_token_save_still_exposes_the_saved_token() {
                         },
                         HeaderFinder::new("x-csrf-token"),
                     )
+                    .token_masking(false)
                     .rotation_policy(CsrfRotationPolicy::PerRequest),
                 )
                 .goal(Application(called.clone())),
@@ -154,4 +156,43 @@ async fn missing_session_handler_is_a_server_error() {
         Some(StatusCode::INTERNAL_SERVER_ERROR)
     );
     assert_eq!(called.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn custom_unverified_store_still_rejects_invalid_or_obsolete_proofs() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let saves = Arc::new(AtomicUsize::new(0));
+    let service = Service::new(
+        Router::new()
+            .hoop(
+                Csrf::new(
+                    Cipher,
+                    Store {
+                        current: Some(("old".into(), "stale-key-proof".into())),
+                        fail_save: false,
+                        saves: saves.clone(),
+                    },
+                    HeaderFinder::new("x-csrf-token"),
+                )
+                .token_masking(false),
+            )
+            .goal(Application(called.clone())),
+    );
+
+    // Unsafe request submitting a token matching the unverified store entry must fail
+    // when the stored proof does not verify under the active cipher.
+    let post_res = TestClient::post("http://localhost/")
+        .add_header("x-csrf-token", "old", true)
+        .send(&service)
+        .await;
+    assert_eq!(post_res.status_code, Some(StatusCode::FORBIDDEN));
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert_eq!(saves.load(Ordering::SeqCst), 0);
+
+    // Safe request replaces the obsolete pair with a freshly issued valid token.
+    let mut get_res = TestClient::get("http://localhost/").send(&service).await;
+    assert_eq!(get_res.status_code, Some(StatusCode::OK));
+    assert_eq!(get_res.take_string().await.unwrap(), "new");
+    assert_eq!(saves.load(Ordering::SeqCst), 1);
+    assert_eq!(called.load(Ordering::SeqCst), 1);
 }
